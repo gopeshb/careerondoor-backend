@@ -1,5 +1,5 @@
 const express = require("express");
-const dotenv = require("dotenv");
+require("dotenv").config();
 const cors = require("cors");
 const morgan = require("morgan");
 const connectDB = require("./config/db");
@@ -13,15 +13,13 @@ const cookieParser = require("cookie-parser");
 const jobRoutes = require("./routes/jobRoutes");
 const internshipRoutes = require("./routes/internshipRoutes");
 
-// Load environment variables
-dotenv.config();
-
 // Connect to MongoDB
 connectDB();
 
 const allowedOrigins = [
   "https://www.careerondoor.tech",
   "https://careerondoor.vercel.app",
+  /^https:\/\/careerondoor-[a-z0-9-]+-gopesh-bhatias-projects\.vercel\.app$/,
   "http://localhost:3000"
 ];
 
