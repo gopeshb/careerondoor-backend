@@ -1,49 +1,12 @@
+const getListingPage = require("../config/listing-page");
 const Job = require("../models/Job")
 const mongoose = require("mongoose")
-const redis = require("../config/redis") // Redis client
 const { ObjectId } = mongoose.Types
-// Helper function to get seconds until midnight UTC for daily expiry
-const getMidnightUTC = () => {
-  const now = new Date();
-  const midnight = new Date(now);
-  midnight.setUTCHours(0, 0, 0, 0);
-  midnight.setUTCDate(now.getUTCDate() + 1);
-  return Math.floor((midnight - now) / 1000);
-};
-
 exports.getJobs = async (req, res) => {
   try {
     const page = Number.parseInt(req.query.page) || 1;
     const limit = Number.parseInt(req.query.limit) || 10;
     const skip = (page - 1) * limit;
-
-    const generateCacheKey = () => {
-      const params = {
-        page,
-        limit,
-        keyword: req.query.keyword || '',
-        experience: req.query.experience || '',
-        country: req.query.country || '',
-        city: req.query.city || '',
-        remote: req.query.remote || '',
-      };
-      return `jobs:v2:${JSON.stringify(params)}`;
-    };
-
-    const cacheKey = generateCacheKey();
-
-    try {
-      const cachedData = await redis.get(cacheKey);
-      if (cachedData) {
-        console.log(`Cache hit for key: ${cacheKey}`);
-        await redis.incr('cache:jobs:hits');
-        return res.json(JSON.parse(cachedData));
-      }
-      console.log(`Cache miss for key: ${cacheKey}`);
-      await redis.incr('cache:jobs:misses');
-    } catch (redisErr) {
-      console.error('Redis cache read error:', redisErr);
-    }
 
     const query = { verified: true };
 
@@ -82,7 +45,10 @@ exports.getJobs = async (req, res) => {
       query.remote = true;
     }
 
+    // Apply listing-only filters before joining company data.
+    const { $or: keywordFilters, ...listingFilters } = query;
     const aggregationPipeline = [
+      { $match: listingFilters },
       {
         $lookup: {
           from: 'companies',
@@ -92,19 +58,20 @@ exports.getJobs = async (req, res) => {
         },
       },
       { $unwind: '$companyDetails' },
-      { $match: query },
     ];
 
-    if (req.query.keyword) {
-      aggregationPipeline[2].$match.$or = aggregationPipeline[2].$match.$or || [];
-      aggregationPipeline[2].$match.$or.push({
-        'companyDetails.name': { $regex: req.query.keyword.trim(), $options: 'i' },
+    if (keywordFilters) {
+      aggregationPipeline.push({
+        $match: { $or: [
+          ...keywordFilters,
+          { 'companyDetails.name': { $regex: req.query.keyword.trim(), $options: 'i' } },
+        ] },
       });
     }
 
-    const countPipeline = [...aggregationPipeline, { $count: 'total' }];
 
-    aggregationPipeline.push(
+
+    const pageStages = [
       { $sort: { createdAt: -1 } },
       { $skip: skip },
       { $limit: limit },
@@ -138,14 +105,9 @@ exports.getJobs = async (req, res) => {
           },
         },
       }
-    );
+    ];
 
-    const [jobs, countResult] = await Promise.all([
-      Job.aggregate(aggregationPipeline).exec(),
-      Job.aggregate(countPipeline).exec(),
-    ]);
-
-    const totalJobs = countResult.length > 0 ? countResult[0].total : 0;
+    const { items: jobs, total: totalJobs } = await getListingPage(Job, aggregationPipeline, pageStages, limit);
 
     const response = {
       jobs,
@@ -154,23 +116,6 @@ exports.getJobs = async (req, res) => {
       totalPages: Math.ceil(totalJobs / limit),
       cachedAt: new Date().toISOString(),
     };
-
-    try {
-      const hasFilters = req.query.keyword || req.query.experience || req.query.country || req.query.city || req.query.remote;
-      if (page <= 3 || !hasFilters) {
-        const secondsUntilMidnight = getMidnightUTC();
-        if (redis.isOpen) {
-          await redis.setEx(cacheKey, secondsUntilMidnight, JSON.stringify(response));
-          await redis.sAdd('jobs:cache:keys', cacheKey);
-          await redis.incr('cache:jobs:hits');
-          console.log(`Cached response for key: ${cacheKey}, expires in ${secondsUntilMidnight}s`);
-        } else {
-          console.warn('Redis not connected, skipping cache write');
-        }
-      }
-    } catch (redisErr) {
-      console.error('Redis cache write error:', redisErr);
-    }
 
     res.json(response);
   } catch (err) {
@@ -723,21 +668,6 @@ exports.verifyJob = async (req, res) => {
 
     job.verified = true;
     await job.save();
-
-    // Invalidate relevant cache entries
-    try {
-      if (redis.isOpen) {
-        const cacheKeys = await redis.sMembers('jobs:cache:keys');
-        if (cacheKeys.length > 0) {
-          await redis.del([...cacheKeys, 'jobs:cache:keys']);
-          console.log(`Invalidated ${cacheKeys.length} cache entries`);
-        }
-      } else {
-        console.warn('Redis not connected, skipping cache invalidation');
-      }
-    } catch (redisErr) {
-      console.error('Redis cache invalidation error:', redisErr);
-    }
 
     res.json({
       message: 'Job verified successfully',

@@ -3,7 +3,6 @@ require("dotenv").config();
 const cors = require("cors");
 const morgan = require("morgan");
 const connectDB = require("./config/db");
-const redisClient = require("./config/redis"); // Redis client
 const userRoutes = require("./routes/userRoutes");
 const errorHandler = require("./middlewares/errorHandler");
 const reviewRoutes = require("./routes/reviewRoutes");

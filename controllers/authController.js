@@ -4,8 +4,7 @@ const bcrypt = require("bcryptjs");
 const otpGenerator = require("otp-generator");
 const nodemailer = require("nodemailer");
 const winston = require("winston");
-const { RateLimiterRedis } = require("rate-limiter-flexible");
-const redis = require("../config/redis");
+const authStore = require("../config/auth-store");
 const validator = require("validator");
 require("dotenv").config();
 const crypto = require("crypto");
@@ -45,60 +44,52 @@ const RATE_LIMIT_POINTS = 3;
 const RATE_LIMIT_DURATION = 30 * 60; // 30 minutes in seconds
 
 // OTP rate limiters (email and IP-based)
-const otpEmailLimiter = new RateLimiterRedis({
-  storeClient: redis,
+const otpEmailLimiter = authStore.makeLimiter({
   keyPrefix: "rl:otp:email",
   points: RATE_LIMIT_POINTS,
   duration: RATE_LIMIT_DURATION,
 });
 
-const otpIpLimiter = new RateLimiterRedis({
-  storeClient: redis,
+const otpIpLimiter = authStore.makeLimiter({
   keyPrefix: "rl:otp:ip",
   points: RATE_LIMIT_POINTS,
   duration: RATE_LIMIT_DURATION,
 });
 
 // Resend OTP rate limiters (email and IP-based)
-const resendOtpEmailLimiter = new RateLimiterRedis({
-  storeClient: redis,
+const resendOtpEmailLimiter = authStore.makeLimiter({
   keyPrefix: "rl:resendotp:email",
   points: RATE_LIMIT_POINTS,
   duration: RATE_LIMIT_DURATION,
 });
 
-const resendOtpIpLimiter = new RateLimiterRedis({
-  storeClient: redis,
+const resendOtpIpLimiter = authStore.makeLimiter({
   keyPrefix: "rl:resendotp:ip",
   points: RATE_LIMIT_POINTS,
   duration: RATE_LIMIT_DURATION,
 });
 
 // Password reset rate limiters (email and IP-based)
-const passwordResetEmailLimiter = new RateLimiterRedis({
-  storeClient: redis,
+const passwordResetEmailLimiter = authStore.makeLimiter({
   keyPrefix: "rl:pwreset:email",
   points: RATE_LIMIT_POINTS,
   duration: RATE_LIMIT_DURATION,
 });
 
-const passwordResetIpLimiter = new RateLimiterRedis({
-  storeClient: redis,
+const passwordResetIpLimiter = authStore.makeLimiter({
   keyPrefix: "rl:pwreset:ip",
   points: RATE_LIMIT_POINTS,
   duration: RATE_LIMIT_DURATION,
 });
 
 // Login rate limiters (email and IP-based)
-const loginEmailLimiter = new RateLimiterRedis({
-  storeClient: redis,
+const loginEmailLimiter = authStore.makeLimiter({
   keyPrefix: "rl:login:email",
   points: RATE_LIMIT_POINTS,
   duration: RATE_LIMIT_DURATION,
 });
 
-const loginIpLimiter = new RateLimiterRedis({
-  storeClient: redis,
+const loginIpLimiter = authStore.makeLimiter({
   keyPrefix: "rl:login:ip",
   points: RATE_LIMIT_POINTS,
   duration: RATE_LIMIT_DURATION,
@@ -122,7 +113,7 @@ try {
 // Helper: Validate email format
 const isValidEmail = (email) => validator.isEmail(email);
 
-// Helper: Generate and store OTP in Redis
+// Helper: Generate and store OTP in MongoDB
 const generateAndStoreOTP = async (email, userData = null) => {
   const otp = otpGenerator.generate(OTP_LENGTH, {
     digits: true,
@@ -133,16 +124,16 @@ const generateAndStoreOTP = async (email, userData = null) => {
   });
   const expiryTime = Date.now() + OTP_EXPIRY_TIME * 1000;
   const otpData = {
+    ...(userData || {}),
     otp,
     expiryTime,
-    ...(userData || {}),
   };
   try {
-    await redis.setEx(`otp:${email}`, OTP_EXPIRY_TIME, JSON.stringify(otpData));
-    logger.info("OTP stored in Redis", { email });
+    await authStore.set(`otp:${email}`, OTP_EXPIRY_TIME, JSON.stringify(otpData));
+    logger.info("OTP stored in MongoDB", { email });
   } catch (error) {
-    logger.error("Failed to store OTP in Redis", { email, error: error.message });
-    throw new AppError("Failed to store OTP", 500, "REDIS_ERROR");
+    logger.error("Failed to store OTP in MongoDB", { email, error: error.message });
+    throw new AppError("Failed to store OTP", 500, "AUTH_STORE_ERROR");
   }
   return otp;
 };
@@ -228,18 +219,18 @@ const sendOTPEmail = async (email, otp) => {
 // Helper: Generate a secure random token
 const generateResetToken = () => crypto.randomBytes(32).toString("hex");
 
-// Helper: Store reset token in Redis
+// Helper: Store reset token in MongoDB
 const storeResetToken = async (email, token) => {
   try {
-    await redis.setEx(
+    await authStore.set(
       `reset:${email}`,
       RESET_TOKEN_EXPIRY,
       JSON.stringify({ token, expiryTime: Date.now() + RESET_TOKEN_EXPIRY * 1000 })
     );
-    logger.info("Reset token stored in Redis", { email });
+    logger.info("Reset token stored in MongoDB", { email });
   } catch (error) {
-    logger.error("Failed to store reset token in Redis", { email, error: error.message });
-    throw new AppError("Failed to store reset token", 500, "REDIS_ERROR");
+    logger.error("Failed to store reset token in MongoDB", { email, error: error.message });
+    throw new AppError("Failed to store reset token", 500, "AUTH_STORE_ERROR");
   }
 };
 
@@ -325,7 +316,7 @@ const sendResetEmail = async (email, token) => {
     return true;
   } catch (error) {
     logger.error("Failed to send reset email", { email, error: error.message });
-    await redis.del(`reset:${email}`);
+    await authStore.remove(`reset:${email}`);
     throw new AppError("Failed to send reset email", 502, "EMAIL_SEND_FAILED");
   }
 };
@@ -369,7 +360,8 @@ exports.register = async (req, res) => {
       throw new AppError("Username already taken", 400, "USERNAME_TAKEN");
     }
 
-    const otp = await generateAndStoreOTP(email, { firstName, lastName, username, password, avatar });
+    const passwordHash = await bcrypt.hash(password, 10);
+    const otp = await generateAndStoreOTP(email, { firstName, lastName, username, passwordHash, avatar });
     await sendOTPEmail(email, otp);
 
     res.status(200).json({ success: true, message: "OTP sent to email, verify to complete registration" });
@@ -394,14 +386,15 @@ exports.verifyOTP = async (req, res) => {
 
     let storedData;
     try {
-      const storedDataStr = await redis.get(`otp:${email}`);
+      const storedDataStr = await authStore.get(`otp:${email}`);
       if (!storedDataStr) {
         throw new AppError("OTP expired or not found. Request a new one.", 400, "OTP_NOT_FOUND");
       }
       storedData = JSON.parse(storedDataStr);
     } catch (error) {
-      logger.error("Failed to retrieve OTP from Redis", { email, error: error.message });
-      throw new AppError("Failed to verify OTP", 500, "REDIS_ERROR");
+      if (error.isOperational) throw error;
+      logger.error("Failed to retrieve OTP from MongoDB", { email, error: error.message });
+      throw new AppError("Failed to verify OTP", 500, "AUTH_STORE_ERROR");
     }
 
     if (storedData.otp !== otp) {
@@ -409,26 +402,25 @@ exports.verifyOTP = async (req, res) => {
     }
 
     if (!storedData.expiryTime || Date.now() > storedData.expiryTime) {
-      await redis.del(`otp:${email}`);
+      await authStore.remove(`otp:${email}`);
       throw new AppError("OTP expired. Request a new one.", 400, "OTP_EXPIRED");
     }
 
-    if (!storedData.firstName || !storedData.lastName || !storedData.username || !storedData.password) {
-      await redis.del(`otp:${email}`);
+    if (!storedData.firstName || !storedData.lastName || !storedData.username || !storedData.passwordHash) {
+      await authStore.remove(`otp:${email}`);
       throw new AppError("Registration data missing. Sign up again.", 400, "MISSING_DATA");
     }
 
-    const hashedPassword = await bcrypt.hash(storedData.password, 10);
     const newUser = await User.create({
       firstName: storedData.firstName,
       lastName: storedData.lastName,
       username: storedData.username,
       email,
       avatar: storedData.avatar,
-      password: hashedPassword,
+      password: storedData.passwordHash,
     });
 
-    await redis.del(`otp:${email}`);
+    await authStore.remove(`otp:${email}`);
 
     const token = jwt.sign({ id: newUser._id }, process.env.JWT_SECRET, { expiresIn: "6h" });
 
@@ -497,14 +489,15 @@ exports.resendOTP = async (req, res) => {
 
     let storedData;
     try {
-      const storedDataStr = await redis.get(`otp:${email}`);
+      const storedDataStr = await authStore.get(`otp:${email}`);
       if (!storedDataStr) {
         throw new AppError("No registration found for this email", 404, "NO_REGISTRATION");
       }
       storedData = JSON.parse(storedDataStr);
     } catch (error) {
-      logger.error("Failed to retrieve OTP from Redis", { email, email: error.message });
-      throw new AppError("Failed to resend OTP", 500, "REDIS_ERROR");
+      if (error.isOperational) throw error;
+      logger.error("Failed to retrieve OTP from MongoDB", { email, error: error.message });
+      throw new AppError("Failed to resend OTP", 500, "AUTH_STORE_ERROR");
     }
 
     const otp = await generateAndStoreOTP(email, storedData);
@@ -599,14 +592,15 @@ exports.validateResetToken = async (req, res) => {
 
     let storedData;
     try {
-      const storedDataStr = await redis.get(`reset:${email}`);
+      const storedDataStr = await authStore.get(`reset:${email}`);
       if (!storedDataStr) {
         throw new AppError("Invalid or expired reset token", 400, "INVALID_TOKEN");
       }
       storedData = JSON.parse(storedDataStr);
     } catch (error) {
-      logger.error("Failed to retrieve reset token from Redis", { email, error: error.message });
-      throw new AppError("Failed to validate token", 500, "REDIS_ERROR");
+      if (error.isOperational) throw error;
+      logger.error("Failed to retrieve reset token from MongoDB", { email, error: error.message });
+      throw new AppError("Failed to validate token", 500, "AUTH_STORE_ERROR");
     }
 
     if (storedData.token !== token) {
@@ -614,7 +608,7 @@ exports.validateResetToken = async (req, res) => {
     }
 
     if (Date.now() > storedData.expiryTime) {
-      await redis.del(`reset:${email}`);
+      await authStore.remove(`reset:${email}`);
       throw new AppError("Reset token has expired", 400, "TOKEN_EXPIRED");
     }
 
@@ -640,14 +634,15 @@ exports.resetPassword = async (req, res) => {
 
     let storedData;
     try {
-      const storedDataStr = await redis.get(`reset:${email}`);
+      const storedDataStr = await authStore.get(`reset:${email}`);
       if (!storedDataStr) {
         throw new AppError("Invalid or expired reset token", 400, "INVALID_TOKEN");
       }
       storedData = JSON.parse(storedDataStr);
     } catch (error) {
-      logger.error("Failed to retrieve reset token from Redis", { email, error: error.message });
-      throw new AppError("Failed to reset password", 500, "REDIS_ERROR");
+      if (error.isOperational) throw error;
+      logger.error("Failed to retrieve reset token from MongoDB", { email, error: error.message });
+      throw new AppError("Failed to reset password", 500, "AUTH_STORE_ERROR");
     }
 
     if (storedData.token !== token) {
@@ -655,7 +650,7 @@ exports.resetPassword = async (req, res) => {
     }
 
     if (Date.now() > storedData.expiryTime) {
-      await redis.del(`reset:${email}`);
+      await authStore.remove(`reset:${email}`);
       throw new AppError("Reset token has expired", 400, "TOKEN_EXPIRED");
     }
 
@@ -672,7 +667,7 @@ exports.resetPassword = async (req, res) => {
     user.password = hashedPassword;
     await user.save();
 
-    await redis.del(`reset:${email}`);
+    await authStore.remove(`reset:${email}`);
 
     res.status(200).json({ success: true, message: "Password reset successful" });
   } catch (error) {
@@ -690,7 +685,7 @@ exports.login = async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    if (!email || !password) {
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
       throw new AppError("Email and password are required", 400, "MISSING_FIELDS");
     }
 
@@ -700,9 +695,12 @@ exports.login = async (req, res) => {
         loginIpLimiter.consume(req.ip),
       ]);
     } catch (error) {
-      logger.warn("Rate limit exceeded for login", { email, ip: req.ip });
+      if (!Number.isFinite(error?.msBeforeNext)) {
+        logger.error("Login rate limiter unavailable", { error: error?.message });
+        throw new AppError("Login is temporarily unavailable. Please try again shortly.", 503, "LOGIN_UNAVAILABLE");
+      }
       throw new AppError(
-        `Too many login attempts from this ${error.key.includes("email") ? "email" : "IP"}. Try again in ${Math.round(error.msBeforeNext / 1000)} seconds.`,
+        `Too many login attempts. Try again in ${Math.max(1, Math.ceil(error.msBeforeNext / 1000))} seconds.`,
         429,
         "RATE_LIMIT_EXCEEDED"
       );
@@ -718,10 +716,13 @@ exports.login = async (req, res) => {
       throw new AppError("Invalid credentials", 400, "INVALID_CREDENTIALS");
     }
 
-    await Promise.all([
+    const limiterResets = await Promise.allSettled([
       loginEmailLimiter.delete(email),
       loginIpLimiter.delete(req.ip),
     ]);
+    if (limiterResets.some((result) => result.status === "rejected")) {
+      logger.warn("Could not reset login rate limiter counters");
+    }
 
     const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: "6h" });
 
@@ -731,7 +732,7 @@ exports.login = async (req, res) => {
       sameSite: "none",
       maxAge: 6 * 60 * 60 * 1000, // 6 hours
     });
-    expiry=Date.now() + 6 * 60 * 60 * 1000; // 6 hours
+    const expiry = Date.now() + 6 * 60 * 60 * 1000;
 
     res.status(200).json({
       success: true,

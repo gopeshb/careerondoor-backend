@@ -1,54 +1,15 @@
+const getListingPage = require("../config/listing-page");
 const Internship = require("../models/Internship")
 const mongoose = require("mongoose")
-const redis = require("../config/redis") // Redis client
 const { ObjectId } = mongoose.Types;
 // Get all internships with filtering, searching, and pagination
 
-
-// Helper function to get seconds until midnight UTC for daily expiry
-const getMidnightUTC = () => {
-  const now = new Date();
-  const midnight = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)
-  );
-  return Math.floor((midnight - now) / 1000); // Seconds until midnight
-};
 
 exports.getInternships = async (req, res) => {
   try {
     const page = Number.parseInt(req.query.page) || 1;
     const limit = Number.parseInt(req.query.limit) || 10;
     const skip = (page - 1) * limit;
-
-    // Generate dynamic cache key based on query parameters
-    const generateCacheKey = () => {
-      const params = {
-        page,
-        limit,
-        keyword: req.query.keyword || '',
-        duration: req.query.duration || '',
-        country: req.query.country || '',
-        city: req.query.city || '',
-        remote: req.query.remote || '',
-      };
-      return `internships:v2:${JSON.stringify(params)}`;
-    };
-
-    const cacheKey = generateCacheKey();
-
-    // Try to get cached data
-    try {
-      const cachedData = await redis.get(cacheKey);
-      if (cachedData) {
-        console.log(`Cache hit for key: ${cacheKey}`);
-        await redis.incr('cache:internships:hits');
-        return res.json(JSON.parse(cachedData));
-      }
-      console.log(`Cache miss for key: ${cacheKey}`);
-      await redis.incr('cache:internships:misses');
-    } catch (redisErr) {
-      console.error('Redis cache read error:', redisErr);
-    }
 
     // Base query
     const query = {};
@@ -86,7 +47,10 @@ exports.getInternships = async (req, res) => {
     }
 
     // Aggregation pipeline
+    // Apply listing-only filters before joining company data.
+    const { $or: keywordFilters, ...listingFilters } = query;
     const aggregationPipeline = [
+      { $match: listingFilters },
       {
         $lookup: {
           from: 'companies',
@@ -96,21 +60,20 @@ exports.getInternships = async (req, res) => {
         },
       },
       { $unwind: '$companyDetails' },
-      { $match: query },
     ];
 
     // Add company name search if keyword is provided
-    if (req.query.keyword) {
-      aggregationPipeline[2].$match.$or = aggregationPipeline[2].$match.$or || [];
-      aggregationPipeline[2].$match.$or.push({
-        'companyDetails.name': { $regex: req.query.keyword.trim(), $options: 'i' },
+    if (keywordFilters) {
+      aggregationPipeline.push({
+        $match: { $or: [
+          ...keywordFilters,
+          { 'companyDetails.name': { $regex: req.query.keyword.trim(), $options: 'i' } },
+        ] },
       });
     }
 
-    // Add sorting, counting, pagination
-    const countPipeline = [...aggregationPipeline, { $count: 'total' }];
 
-    aggregationPipeline.push(
+    const pageStages = [
       { $sort: { createdAt: -1 } },
       { $skip: skip },
       { $limit: limit },
@@ -141,15 +104,9 @@ exports.getInternships = async (req, res) => {
           },
         },
       }
-    );
+    ];
 
-    // Execute queries
-    const [internships, countResult] = await Promise.all([
-      Internship.aggregate(aggregationPipeline).exec(),
-      Internship.aggregate(countPipeline).exec(),
-    ]);
-
-    const totalInternships = countResult.length > 0 ? countResult[0].total : 0;
+    const { items: internships, total: totalInternships } = await getListingPage(Internship, aggregationPipeline, pageStages, limit);
 
     const response = {
       internships,
@@ -158,24 +115,6 @@ exports.getInternships = async (req, res) => {
       totalPages: Math.ceil(totalInternships / limit),
       cachedAt: new Date().toISOString(),
     };
-
-    // Cache the response only for popular queries (page <= 3 or no filters)
-    try {
-      const hasFilters = req.query.keyword || req.query.duration || req.query.country || req.query.city || req.query.remote;
-      if (page <= 3 || !hasFilters) {
-        const secondsUntilMidnight = getMidnightUTC();
-        if (redis.isOpen) {
-          await redis.setEx(cacheKey, secondsUntilMidnight, JSON.stringify(response));
-          await redis.sAdd('internships:cache:keys', cacheKey);
-          await redis.incr('cache:internships:hits');
-          console.log(`Cached response for key: ${cacheKey}, expires in ${secondsUntilMidnight}s`);
-        } else {
-          console.warn('Redis not connected, skipping cache write');
-        }
-      }
-    } catch (redisErr) {
-      console.error('Redis cache write error:', redisErr);
-    }
 
     res.json(response);
   } catch (err) {
@@ -488,16 +427,6 @@ exports.verifyInternship = async (req, res) => {
     internship.verified = true;
     await internship.save();
 
-    try {
-      const cacheKeys = await redis.smembers('internships:cache:keys');
-      if (cacheKeys.length > 0) {
-        await redis.del([...cacheKeys, 'internships:cache:keys']);
-        console.log(`Invalidated ${cacheKeys.length} cache entries`);
-      }
-    } catch (redisErr) {
-      console.error('Redis cache invalidation error:', redisErr);
-    }
-
     res.json({
       message: 'Internship verified successfully',
       internship,
@@ -603,21 +532,6 @@ exports.verifyInternship = async (req, res) => {
    
     internship.verified = true;
     await internship.save();
-
-    // Invalidate relevant cache entries
-    try {
-      if (redis.isOpen) {
-        const cacheKeys = await redis.sMembers('internships:cache:keys');
-        if (cacheKeys.length > 0) {
-          await redis.del([...cacheKeys, 'internships:cache:keys']);
-          console.log(`Invalidated ${cacheKeys.length} cache entries for internship ${internshipId}`);
-        }
-      } else {
-        console.warn('Redis not connected, skipping cache invalidation');
-      }
-    } catch (redisErr) {
-      console.error('Redis cache invalidation error:', redisErr);
-    }
 
     res.json({
       message: 'Internship verified successfully',
