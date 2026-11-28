@@ -2,16 +2,24 @@ const getListingPage = require("../config/listing-page");
 const Job = require("../models/Job")
 const mongoose = require("mongoose")
 const { ObjectId } = mongoose.Types
+const searchText = (value) => typeof value === 'string' ? value.trim().slice(0, 120) : '';
+const literalRegex = (value) => Array.from(value, char => '.*+?^$()[]{}|\\'.includes(char) ? '\\' + char : char).join('');
+const activeJobs = () => ({ verified: true, last_date: { $gt: new Date() } });
 exports.getJobs = async (req, res) => {
   try {
-    const page = Number.parseInt(req.query.page) || 1;
-    const limit = Number.parseInt(req.query.limit) || 10;
+    const page = Number(req.query.page ?? 1);
+    const requestedLimit = Number(req.query.limit ?? 10);
+    if (!Number.isSafeInteger(page) || page < 1 || page > 100000 ||
+        !Number.isSafeInteger(requestedLimit) || requestedLimit < 1) {
+      return res.status(400).json({ message: 'Page and limit must be positive integers.' });
+    }
+    const limit = Math.min(100, requestedLimit);
     const skip = (page - 1) * limit;
 
-    const query = { verified: true };
+    const query = activeJobs();
 
-    if (req.query.keyword) {
-      const keyword = req.query.keyword.trim();
+    const keyword = literalRegex(searchText(req.query.keyword));
+    if (keyword) {
       query.$or = [
         { role: { $regex: keyword, $options: 'i' } },
         { skills_required: { $elemMatch: { $regex: keyword, $options: 'i' } } },
@@ -23,26 +31,26 @@ exports.getJobs = async (req, res) => {
       if (req.query.experience === 'fresher') {
         query.min_experience = 0;
       } else if (req.query.experience === '0-2') {
-        query.min_experience = { $gte: 0 };
-        query.max_experience = { $lte: 2 };
+        query.min_experience = { $gte: 0, $lte: 2 };
       } else if (req.query.experience === '2-5') {
-        query.min_experience = { $gte: 2 };
-        query.max_experience = { $lte: 5 };
+        query.min_experience = { $gte: 2, $lte: 5 };
       } else if (req.query.experience === '5+') {
         query.min_experience = { $gte: 5 };
       }
     }
 
-    if (req.query.country) {
-      query.country = { $regex: `^${req.query.country.trim()}$`, $options: 'i' };
+    const country = searchText(req.query.country);
+    if (country && country !== 'all') {
+      query.country = { $regex: '^' + literalRegex(country) + '$', $options: 'i' };
     }
 
-    if (req.query.city) {
-      query.cities = { $regex: `^${req.query.city.trim()}$`, $options: 'i' };
+    const city = searchText(req.query.city);
+    if (city && city !== 'all') {
+      query.cities = { $regex: '^' + literalRegex(city) + '$', $options: 'i' };
     }
 
-    if (req.query.remote === 'true') {
-      query.remote = true;
+    if (req.query.remote === 'true' || req.query.remote === 'false') {
+      query.remote = req.query.remote === 'true';
     }
 
     // Apply listing-only filters before joining company data.
@@ -64,7 +72,7 @@ exports.getJobs = async (req, res) => {
       aggregationPipeline.push({
         $match: { $or: [
           ...keywordFilters,
-          { 'companyDetails.name': { $regex: req.query.keyword.trim(), $options: 'i' } },
+          { 'companyDetails.name': { $regex: keyword, $options: 'i' } },
         ] },
       });
     }
@@ -72,7 +80,7 @@ exports.getJobs = async (req, res) => {
 
 
     const pageStages = [
-      { $sort: { createdAt: -1 } },
+      { $sort: { createdAt: -1, _id: -1 } },
       { $skip: skip },
       { $limit: limit },
       {
@@ -127,19 +135,18 @@ exports.getJobs = async (req, res) => {
 // Controller to get all available locations for dropdown
 exports.getLocations = async (req, res) => {
   try {
-    // Get distinct countries
-    const countries = await Job.distinct("country", { verified: true });
-    
-    // Get distinct cities across all jobs
-    const cities = await Job.distinct("cities", { verified: true });
-    
-    // Filter out any null or empty values
-    const filteredCities = cities.flat().filter(city => city && city.trim() !== '');
-    
-    res.json({
-      countries: countries.sort(),
-      cities: [...new Set(filteredCities)].sort() // Remove duplicates and sort
-    });
+    const locations = await Job.aggregate([
+      { $match: activeJobs() },
+      { $unwind: { path: '$cities', preserveNullAndEmptyArrays: true } },
+      { $group: { _id: '$country', cities: { $addToSet: '$cities' } } },
+      { $sort: { _id: 1 } },
+    ]);
+    const citiesByCountry = Object.fromEntries(locations.map(({ _id, cities }) =>
+      [_id, [...new Set(cities.filter(Boolean).map(city => city.trim()).filter(Boolean))].sort()]
+    ));
+    const countries = Object.keys(citiesByCountry);
+    const cities = [...new Set(Object.values(citiesByCountry).flat())].sort();
+    res.json({ countries, cities, citiesByCountry });
   } catch (err) {
     console.error("Error fetching locations:", err);
     res.status(500).json({ message: "Server error" });
@@ -214,27 +221,6 @@ exports.getJobById = async (req, res) => {
 }
 
 // Get all available locations for dropdown
-exports.getLocations = async (req, res) => {
-  try {
-    // Get distinct countries
-    const countries = await Job.distinct("country", { verified: true })
-
-    // Get distinct cities across all jobs
-    const cities = await Job.distinct("cities", { verified: true })
-
-    // Filter out any null or empty values
-    const filteredCities = cities.flat().filter((city) => city && city.trim() !== "")
-
-    res.json({
-      countries: countries.sort(),
-      cities: [...new Set(filteredCities)].sort(), // Remove duplicates and sort
-    })
-  } catch (err) {
-    console.error("Error fetching locations:", err)
-    res.status(500).json({ message: "Server error" })
-  }
-}
-
 // Create a new job
 exports.createJob = async (req, res) => {
   try {
