@@ -300,7 +300,7 @@ async function main() {
       assert.equal((await Company.findById(saved.companyId)).name, "New Fixture Employer");
       assert.equal((await Company.findById(saved.companyId)).verified, false);
       assert.equal(await Job.countDocuments(filter), 1);
-      assert.equal(providerRequests, 7);
+      assert.equal(providerRequests, 5);
     } finally {
       global.fetch = networkFetch;
     }

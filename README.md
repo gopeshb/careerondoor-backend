@@ -40,8 +40,8 @@ New employer records do not receive the site's verified company status.
 Set `FIRECRAWL_API_KEY` and `GEMINI_API_KEY` in the backend environment.
 Use Free plans with paid overages disabled. Jobs and
 internships have separate search queries and eligibility instructions in
-`config/listing-discovery.js`. The worker attempts up to 25 jobs and 5
-internships, using a 30-credit Firecrawl allowance per invocation. Repeated
+`config/listing-discovery.js`. The current target is 25 jobs and 0 internships.
+The worker uses its 30-credit Firecrawl allowance for jobs. Repeated
 manual runs also consume quota. At one run per day that reserves up to 930
 credits in a 31-day month, within the [Firecrawl Free plan's monthly credit
 allowance](https://www.firecrawl.dev/pricing). Provider rate limits and the

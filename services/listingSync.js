@@ -23,6 +23,7 @@ async function readOfficialPage(url, fetchImpl) {
       await stream.cancel().catch(() => {});
     }
     const html = Buffer.concat(chunks).toString("utf8");
+    const apply = /<(?:a|button)\b[^>]*>\s*(Apply(?: now| for this (?:job|role|position))?)\s*<\//i.exec(html)?.[1];
     const postings = [...html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
     for (const [, raw] of postings) {
       let data;
@@ -37,21 +38,29 @@ async function readOfficialPage(url, fetchImpl) {
         if (Number.isFinite(expires) && expires <= Date.now()) return { closed: true };
         return {
           title: posting.title,
-          text: [posting.title, JSON.stringify(posting)].join("\n").slice(0, 24000),
+          text: [posting.title, apply, JSON.stringify(posting)].filter(Boolean).join("\n").slice(0, 24000),
         };
+      }
+    }
+    const main = /<(main|article)\b[^>]*>([\s\S]*?)<\/\1>/i.exec(html)?.[2];
+    if (apply && main && /<h1\b/i.test(main)) {
+      const content = main.replace(/<(script|style|template|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+        .replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/\s+/g, " ").trim();
+      if (content.length >= 300 && /(?:responsibilities|qualifications|job description|what you.ll do)/i.test(content)) {
+        return { text: (apply + "\n" + content).slice(0, 12000) };
       }
     }
   } catch { /* Use the bounded Firecrawl fallback. */ }
   return null;
 }
 
-async function* readCandidates(candidates, sources, readPage) {
+async function* readCandidates(candidates, sources, readPage, openPageFetch) {
   const pageConcurrency = 4;
   for (let offset = 0; offset < candidates.length; offset += pageConcurrency) {
     const pages = await Promise.all(candidates.slice(offset, offset + pageConcurrency).map(async candidate => {
       const url = canonicalUrl(candidate?.url);
       const source = url && approvedSource(url, sources);
-      return { url, source, direct: source ? await readPage(url) : null };
+      return { url, source, direct: source || (url && openPageFetch && !sources.length) ? await readPage(url) : null };
     }));
     yield* pages;
   }
@@ -64,22 +73,21 @@ function interleaveSearchResults(results) {
   ).flat();
 }
 
-async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, extract = extractListing }) {
+async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, extract = extractListing, openPageFetch,
+  strategies = profiles }) {
   const listings = [];
   const publishedUrls = new Set();
   const failures = [];
-  const skipped = { unapproved: 0, duplicates: 0, unreadable: 0, closed: 0, ineligible: 0, unverified: 0, wrongType: 0 };
+  const skipped = { unapproved: 0, duplicates: 0, unreadable: 0, scrapeBudget: 0, closed: 0, ineligible: 0, unverified: 0, wrongType: 0 };
   const batches = [];
   const officialPages = new Map();
   const scrapedPages = new Map();
   function readPage(url) {
-    if (!officialPages.has(url.href)) officialPages.set(url.href, readOfficialPage(url, fetchImpl));
+    if (!officialPages.has(url.href)) officialPages.set(url.href, readOfficialPage(url, openPageFetch ?? fetchImpl));
     return officialPages.get(url.href);
   }
-  async function scrapePage(url, type) {
+  async function scrapePage(url) {
     if (scrapedPages.has(url)) return scrapedPages.get(url);
-    // Preserve part of the shared scrape allowance for the internship run.
-    if (type === "job" && firecrawl.reservedCredits >= 23) return null;
     const page = await firecrawl.scrape(url);
     const status = page?.metadata?.statusCode;
     if ((status >= 200 && status < 300) || status === 404 || status === 410) {
@@ -88,7 +96,8 @@ async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, ext
     return page;
   }
   const sites = [...new Set(sources.map(source => "site:" + source.hostname + source.pathPrefix))];
-  for (const [type, profile] of Object.entries(profiles)) {
+  for (const [type, strategy] of Object.entries(strategies)) {
+    if (strategy.target === 0) continue;
     const results = [];
     async function discover(query) {
       try {
@@ -101,34 +110,36 @@ async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, ext
         failures.push({ type, reason: "Discovery request failed" });
       }
     }
-    for (const [index, focus] of profile.focuses.entries()) {
-      const start = sites.length ? (index * 5) % sites.length : 0;
-      const group = sites.concat(sites).slice(start, start + Math.min(5, sites.length));
-      const scope = group.length > 1 ? "(" + group.join(" OR ") + ")" : group[0];
-      await discover([scope, profile.query, focus, !scope && "official employer careers application"].filter(Boolean).join(" "));
+    for (const query of strategy.searchQueries(sites)) {
+      await discover(query);
     }
     const hasApprovedCandidate = results.flat().some(candidate => {
       const url = canonicalUrl(candidate?.url);
       return url && approvedSource(url, sources);
     });
     if (!hasApprovedCandidate && sites.length) {
-      await discover(profile.query + " India");
+      await discover(strategy.fallbackQuery);
     }
-    batches.push({ type, profile, candidates: interleaveSearchResults(results) });
+    batches.push({ type, strategy, candidates: interleaveSearchResults(results) });
   }
 
-  for (const { type, profile, candidates } of batches) {
+  for (const { type, strategy, candidates } of batches) {
     const seen = new Set();
     let accepted = 0;
-    for await (const { url, source, direct } of readCandidates(candidates, sources, readPage)) {
-      if (accepted >= profile.target) break;
+    for await (const { url, source, direct } of readCandidates(candidates, sources, readPage, openPageFetch)) {
+      if (accepted >= strategy.target) break;
       if (!url || (sources.length && !source)) { skipped.unapproved++; continue; }
       if (seen.has(url.href) || publishedUrls.has(url.href)) { skipped.duplicates++; continue; }
       seen.add(url.href);
       let stage = "firecrawl-scrape";
       try {
         if (direct?.closed) { skipped.closed++; continue; }
-        const fallback = direct ? null : await scrapePage(url.href, type);
+        if (!direct && !scrapedPages.has(url.href) && !firecrawl.quotaStatus &&
+            !strategy.canScrape(firecrawl.remainingCredits)) {
+          skipped.scrapeBudget++;
+          continue;
+        }
+        const fallback = direct ? null : await scrapePage(url.href);
         if (!direct && (!fallback ||
             !Number.isInteger(fallback.metadata?.statusCode) ||
             fallback.metadata.statusCode < 200 || fallback.metadata.statusCode >= 300)) {
@@ -150,13 +161,13 @@ async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, ext
         const title = direct?.title;
         if (typeof body !== "string" || !body.trim()) continue;
         stage = "gemini-extraction";
-        const data = await extract(body.slice(0, 24000), { fetchImpl, instruction: profile.instruction });
+        const data = await extract(body.slice(0, 24000), { fetchImpl, instruction: strategy.instruction });
         if (data.status !== "eligible") {
           const reason = ["closed", "ineligible", "unverified"].includes(data.status) ? data.status : "unverified";
           skipped[reason]++;
           continue;
         }
-        if (data.type !== type) { skipped.wrongType++; continue; }
+        if (!strategy.accepts(data)) { skipped.wrongType++; continue; }
         const company = source?.company ?? data.company;
         if (!company || (!source && !data.applicationEvidence) || !data.description || !(title || data.title)) {
           skipped.unverified++;

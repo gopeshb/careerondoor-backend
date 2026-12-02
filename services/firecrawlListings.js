@@ -43,6 +43,7 @@ function createFirecrawl({ key, fetchImpl = fetch, dailyBudget = 30, now = Date.
       return request("scrape", { url, formats: ["markdown"], onlyMainContent: true }, 1);
     },
     get reservedCredits() { return reserved; },
+    get remainingCredits() { return dailyBudget - reserved; },
     get quotaStatus() { return quotaStatus; },
   };
 }

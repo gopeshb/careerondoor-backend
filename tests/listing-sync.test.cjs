@@ -3,7 +3,12 @@ const { test } = require("node:test");
 const { canonicalUrl, approvedSource } = require("../config/listing-sources");
 const { createFirecrawl } = require("../services/firecrawlListings");
 const { extractListing } = require("../services/geminiListing");
-const { collectListings } = require("../services/listingSync");
+const { collectListings: collect } = require("../services/listingSync");
+const strategies = require("../config/listing-discovery");
+const collectListings = options => collect({
+  strategies: { ...strategies, internship: { ...strategies.internship, target: 5 } },
+  ...options,
+});
 
 const sources = [{ hostname: "example.com", pathPrefix: "/jobs/", company: "Example" }];
 
@@ -253,6 +258,7 @@ test("the worker connects discovery, Gemini extraction, and a dry-run import", a
       const url = new URL(input);
       if (url.hostname === "api.firecrawl.dev") {
         const internship = JSON.parse(request.body).query.includes("internships");
+        assert.equal(internship, false, "A disabled internship strategy must not search");
         return Response.json({ success: true, data: { web: [{ url: "https://example.com/jobs/" + (internship ? "intern" : "job") }] } });
       }
       if (url.hostname === "example.com") {
@@ -273,16 +279,17 @@ test("the worker connects discovery, Gemini extraction, and a dry-run import", a
       assert.equal(request.headers.Authorization, "Bearer synthetic-import-token");
       const body = JSON.parse(request.body);
       assert.equal(body.dryRun, true);
-      assert.deepEqual(body.listings.map(row => row.type), ["job", "internship"]);
+      assert.deepEqual(body.listings.map(row => row.type), ["job"]);
       assert.ok(body.listings.every(row => row.requiredSkills[0] === "JavaScript" && row.deadline === null));
       imports++;
-      return Response.json({ inserted: 2, updated: 0, rejected: [] });
+      return Response.json({ inserted: 1, updated: 0, rejected: [] });
     } });
     assert.equal(imports, 1);
-    assert.equal(result.inserted, 2);
+    assert.equal(result.inserted, 1);
     assert.equal(result.dryRun, true);
     assert.equal(result.jobsShortfall, 24);
-    assert.equal(result.internshipsShortfall, 4);
+    assert.equal(result.internshipsShortfall, 0);
+    assert.equal(result.firecrawlCreditsReserved, 6);
   } finally {
     for (const [name, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[name];
@@ -404,6 +411,54 @@ test("a rejected scrape URL does not abort discovery of later postings", async (
   assert.equal(result.listings.length, 1);
   assert.deepEqual(result.failures, [400, 403].map(status =>
     ({ type: "job", stage: "firecrawl-scrape", source: "example.com", status })));
+});
+
+test("open discovery can extract directly from a structured posting after scrape credits run out", async () => {
+  const url = "https://careers.example.com/jobs/engineer";
+  const result = await collectListings({
+    firecrawl: {
+      remainingCredits: 0,
+      async search(query) { return query.includes("internships") ? [] : [{ url }]; },
+      async scrape() { assert.fail("No scrape credits should be consumed"); },
+    },
+    openPageFetch: async address => {
+      assert.equal(String(address), url);
+      return new Response('<a href="/apply">Apply now</a><script type="application/ld+json">' + JSON.stringify({
+        "@type": "JobPosting", title: "Junior engineer", description: "Software development in India",
+        hiringOrganization: { name: "Example" },
+      }) + "</script>", { headers: { "content-type": "text/html" } });
+    },
+    extract: async text => {
+      assert.match(text, /Apply now/);
+      return { status: "eligible", type: "job", company: "Example", applicationEvidence: "Apply now",
+        description: "Software development in India" };
+    },
+  });
+  assert.equal(result.listings.length, 1);
+  assert.equal(result.listings[0].title, "Junior engineer");
+});
+
+test("open discovery can use an individual HTML job page without structured metadata", async () => {
+  const url = "https://careers.example.com/jobs/associate";
+  const result = await collectListings({
+    firecrawl: {
+      remainingCredits: 0,
+      async search(query) { return query.includes("internships") ? [] : [{ url }]; },
+      async scrape() { assert.fail("No scrape credits should be consumed"); },
+    },
+    openPageFetch: async () => new Response(`<main><h1>Junior Engineer</h1><h2>Responsibilities</h2><p>${
+      "Build software for the India team at Example. ".repeat(8)
+    }</p><a href="/apply">Apply now</a><script>ignore this script</script></main>`, {
+      headers: { "content-type": "text/html" },
+    }),
+    extract: async text => {
+      assert.match(text, /Responsibilities/);
+      assert.doesNotMatch(text, /ignore this script/);
+      return { status: "eligible", type: "job", title: "Junior Engineer", company: "Example",
+        applicationEvidence: "Apply now", description: "Build software in India" };
+    },
+  });
+  assert.equal(result.listings.length, 1);
 });
 
 test("the sync route records failure, allows one retry, and exposes the final result", async t => {
