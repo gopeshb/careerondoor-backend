@@ -70,4 +70,14 @@ function makeLimiter({ keyPrefix, points, duration }) {
   };
 }
 
-module.exports = { set, get, replaceIfCurrent, removeIfCurrent, remove, makeLimiter };
+async function claim(key, expiresAt) {
+  try {
+    await AuthState.create({ _id: key, expiresAt });
+    return true;
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+    return false;
+  }
+}
+
+module.exports = { set, get, replaceIfCurrent, removeIfCurrent, remove, makeLimiter, claim };

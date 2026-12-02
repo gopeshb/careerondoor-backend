@@ -1,12 +1,12 @@
 const isHttpsUrl = require("../config/https-url");
 const getListingPage = require("../config/listing-page");
+const activeJobs = require("../config/active-listings");
 const Job = require("../models/Job")
 const User = require("../models/User")
 const mongoose = require("mongoose")
 const { ObjectId } = mongoose.Types
 const searchText = (value) => typeof value === 'string' ? value.trim().slice(0, 120) : '';
 const literalRegex = (value) => Array.from(value, char => '.*+?^$()[]{}|\\'.includes(char) ? '\\' + char : char).join('');
-const activeJobs = () => ({ verified: true, last_date: { $gt: new Date() } });
 exports.getJobs = async (req, res) => {
   try {
     const page = Number(req.query.page ?? 1);
@@ -75,6 +75,9 @@ exports.getJobs = async (req, res) => {
           currency: 1,
           applylink: 1,
           last_date: 1,
+          applicationDeadline: 1,
+          expiresAt: 1,
+          sourceUrl: 1,
           description: 1,
           verified: 1,
           createdAt: 1,
@@ -165,11 +168,15 @@ exports.getJobById = async (req, res) => {
           cities: 1,
           remote: 1,
           skills_required: 1,
+          preferredSkills: 1,
           min_salary: 1,
           max_salary: 1,
           currency: 1,
           applylink: 1,
           last_date: 1,
+          applicationDeadline: 1,
+          expiresAt: 1,
+          sourceUrl: 1,
           description: 1,
           verified: 1,
           createdAt: 1,

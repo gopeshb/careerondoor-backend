@@ -1,0 +1,386 @@
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+const { canonicalUrl, approvedSource } = require("../config/listing-sources");
+const { createFirecrawl } = require("../services/firecrawlListings");
+const { extractListing } = require("../services/geminiListing");
+const { collectListings } = require("../services/listingSync");
+
+const sources = [{ hostname: "example.com", pathPrefix: "/jobs/", company: "Example" }];
+
+test("canonical URLs deduplicate tracking links and reject unapproved paths", () => {
+  assert.equal(canonicalUrl("https://example.com/jobs/1?utm_source=x#top").href, "https://example.com/jobs/1");
+  assert.equal(approvedSource(new URL("https://example.com/jobs-other/1"), sources), undefined);
+  assert.equal(canonicalUrl("http://example.com/jobs/1"), null);
+});
+
+test("Firecrawl reserves separate search and scrape credits", async () => {
+  const calls = [];
+  const client = createFirecrawl({ key: "fixture", dailyBudget: 3, fetchImpl: async url => {
+    calls.push(url);
+    return Response.json({ success: true, data: { web: [] } });
+  } });
+  await client.search("job query");
+  await client.scrape("https://example.com/jobs/1");
+  assert.equal(await client.scrape("https://example.com/jobs/2"), null);
+  assert.equal(calls.length, 2);
+  assert.equal(client.reservedCredits, 3);
+});
+
+test("job and internship strategies share extraction and deduplication", async () => {
+  const queries = [];
+  const pageReads = [];
+  const result = await collectListings({
+    sources,
+    firecrawl: {
+      async search(query) {
+        queries.push(query);
+        return (query.includes("internships") ? ["intern"] : ["junior", "intern"])
+          .map(slug => ({ url: "https://example.com/jobs/" + slug }));
+      },
+      async scrape() { assert.fail("Direct structured job data should avoid scraping"); },
+    },
+    fetchImpl: async url => {
+      pageReads.push(String(url));
+      return new Response(
+        '<script type="application/ld+json">' + JSON.stringify({
+          "@type": "JobPosting", title: "Software Engineer", description: String(url),
+        }) + "</script>", { headers: { "content-type": "text/html" } }
+      );
+    },
+    extract: async (text, { instruction }) => {
+      const type = text.includes("/intern") ? "internship" : "job";
+      if (type === "internship" && instruction.includes("Reject internships")) return { status: "ineligible" };
+      assert.match(instruction, type === "job" ? /Reject internships/ : /explicitly advertised software internships/);
+      return { status: "eligible", type, description: "Fixture" };
+    },
+  });
+  assert.equal(queries.length, 5);
+  assert.equal(pageReads.length, 2);
+  assert.deepEqual(result.listings.map(item => item.type), ["job", "internship"]);
+});
+
+test("Gemini gets structured schema and removes unsupported deadline evidence", async () => {
+  const original = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "fixture";
+  try {
+    const result = await extractListing("Official software job text", { fetchImpl: async (url, request) => {
+      assert.match(url, /^https:\/\/generativelanguage\.googleapis\.com\//);
+      assert.equal(request.headers["x-goog-api-key"], "fixture");
+      assert.equal(JSON.parse(request.body).generationConfig.responseMimeType, "application/json");
+      return Response.json({ candidates: [{
+        finishReason: "STOP", content: { parts: [{ text: JSON.stringify({
+          status: "eligible", type: "job", title: "Engineer", cities: [], remote: false,
+          company: "Invented Employer", companyEvidence: "Invented Employer is hiring", applicationEvidence: "Invented apply button",
+          requiredSkills: [], preferredSkills: [], description: "Verified job", minExperience: null, duration: null, deadline: "2099-01-01", deadlineEvidence: "invented deadline",
+        }) }] },
+      }] });
+    } });
+    assert.equal(result.deadline, null);
+    assert.equal(result.deadlineEvidence, null);
+    assert.equal(result.company, null);
+    assert.equal(result.applicationEvidence, null);
+  } finally {
+    if (original === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = original;
+  }
+});
+
+test("Gemini retries short temporary failures and stops when quota requires a long wait", async () => {
+  const original = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "fixture";
+  try {
+    const delays = [];
+    let requests = 0;
+    await assert.rejects(extractListing("Official posting", {
+      sleep: async delay => delays.push(delay),
+      fetchImpl: async (_url, request) => {
+        assert.equal(request.redirect, "error");
+        requests++;
+        return requests === 1
+          ? new Response(null, { status: 503, headers: { "retry-after": "1" } })
+          : new Response(null, { status: 429, headers: { "retry-after": "90" } });
+      },
+    }), { status: 429 });
+    assert.equal(requests, 2);
+    assert.deepEqual(delays, [1000]);
+  } finally {
+    if (original === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = original;
+  }
+});
+
+test("a failed discovery query preserves results from other queries", async () => {
+  let requests = 0;
+  const result = await collectListings({
+    sources,
+    firecrawl: {
+      async search() {
+        if (++requests === 1) throw new Error("discovery temporarily unavailable");
+        return [];
+      },
+    },
+  });
+  assert.equal(requests, 7);
+  assert.deepEqual(result.failures, [{ type: "job", reason: "Discovery request failed" }]);
+});
+
+test("bulk import retries the same payload and keeps the token in an HTTPS header", async () => {
+  const { importListings } = require("../services/listingImportClient");
+  const requests = [];
+  const result = await importListings({
+    backendUrl: "https://backend.example",
+    token: "synthetic-test-token",
+    listings: [{ type: "job" }],
+    dryRun: true,
+    sleep: async () => {},
+    fetchImpl: async (url, request) => {
+      assert.equal(String(url), "https://backend.example/api/internal/listings/import");
+      assert.equal(request.headers.Authorization, "Bearer synthetic-test-token");
+      assert.equal(request.redirect, "error");
+      requests.push(request.body);
+      return requests.length === 1
+        ? new Response(null, { status: 503 })
+        : Response.json({ inserted: 1, updated: 0, rejected: [] });
+    },
+  });
+  assert.deepEqual(result, { inserted: 1, updated: 0, rejected: [], failedBatches: [] });
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], requests[1]);
+});
+
+test("bulk import does not retry invalid credentials or send them over remote HTTP", async () => {
+  const { importListings } = require("../services/listingImportClient");
+  let calls = 0;
+  const fixture = {
+    token: "synthetic-test-token", listings: [{}], dryRun: true,
+    fetchImpl: async () => { calls++; return new Response(null, { status: 401 }); },
+  };
+  await assert.rejects(importListings({ ...fixture, backendUrl: "http://backend.example" }), /HTTPS/);
+  assert.equal(calls, 0);
+  await assert.rejects(importListings({ ...fixture, backendUrl: "https://backend.example" }), { status: 401 });
+  assert.equal(calls, 1);
+});
+
+test("batch service resolves the employer once and keeps five-day expiry insert-only", async t => {
+  const Company = require("../models/Company");
+  const Job = require("../models/Job");
+  const { saveListingBatch } = require("../services/saveListingBatch");
+  const lookup = t.mock.method(Company, "findOne", () => ({
+    select: () => ({ lean: async () => ({ _id: "company-fixture" }) }),
+  }));
+  const exists = t.mock.method(Job, "exists", async () => null);
+  const update = t.mock.method(Job, "updateOne", async () => ({ upsertedCount: 1 }));
+  const now = new Date("2026-12-02T00:00:00Z");
+  const listings = [1, 2].map(id => ({
+    type: "job", title: "Engineer", company: "Example", description: "Public posting",
+    sourceUrl: "https://example.com/jobs/" + id,
+    applyUrl: "https://example.com/jobs/" + id,
+  }));
+  const dryRun = await saveListingBatch({ listings, dryRun: true, sources, now });
+  assert.equal(dryRun.inserted, 2);
+  assert.equal(exists.mock.callCount(), 2);
+  assert.equal(update.mock.callCount(), 0);
+
+  const saved = await saveListingBatch({ listings, dryRun: false, sources, now });
+  assert.equal(saved.inserted, 2);
+  assert.equal(lookup.mock.callCount(), 2);
+  for (const call of update.mock.calls) {
+    const [, patch] = call.arguments;
+    assert.equal(patch.$set.expiresAt, undefined);
+    assert.equal(patch.$setOnInsert.expiresAt.toISOString(), "2026-12-07T00:00:00.000Z");
+  }
+});
+
+test("a failed import batch does not prevent later batches from reaching the API", async () => {
+  const { importListings } = require("../services/listingImportClient");
+  const seen = [];
+  const result = await importListings({
+    backendUrl: "https://backend.example", token: "fixture", dryRun: false,
+    listings: Array.from({ length: 6 }, (_, index) => ({ index })),
+    sleep: async () => {},
+    fetchImpl: async (_url, request) => {
+      const { listings } = JSON.parse(request.body);
+      seen.push(listings[0].index);
+      return listings[0].index === 0
+        ? new Response(null, { status: 503 })
+        : Response.json({ inserted: 1, updated: 0, rejected: [] });
+    },
+  });
+  assert.deepEqual(seen, [0, 0, 0, 5]);
+  assert.equal(result.inserted, 1);
+  assert.deepEqual(result.failedBatches, [{ offset: 0, count: 5, status: 503 }]);
+});
+
+test("expired structured postings and failed scrape pages never reach Gemini", async () => {
+  const result = await collectListings({
+    sources,
+    firecrawl: {
+      async search() {
+        return ["expired", "closed", "redirected"].map(id => ({ url: "https://example.com/jobs/" + id }));
+      },
+      async scrape(url) {
+        return {
+          markdown: "This page is unavailable",
+          metadata: {
+            statusCode: url.endsWith("/closed") ? 404 : 200,
+            sourceURL: url.endsWith("/closed") ? url : "https://other.example/jobs/redirected",
+          },
+        };
+      },
+    },
+    fetchImpl: async url => String(url).endsWith("/expired")
+      ? new Response('<script type="application/ld+json">' + JSON.stringify({
+        "@type": "JobPosting", title: "Engineer", description: "Expired fixture", validThrough: "2000-01-01",
+      }) + "</script>", { headers: { "content-type": "text/html" } })
+      : new Response(null, { status: 503 }),
+    async extract() { assert.fail("Unverified posting must not reach Gemini"); },
+  });
+  assert.deepEqual(result.listings, []);
+  assert.deepEqual(result.failures, []);
+});
+
+test("the worker connects discovery, Gemini extraction, and a dry-run import", async () => {
+  const { runListingsSync } = require("../scripts/sync-listings");
+  const env = {
+    FIRECRAWL_API_KEY: "synthetic-search-key", GEMINI_API_KEY: "synthetic-gemini-key",
+    LISTINGS_IMPORT_TOKEN: "synthetic-import-token", LISTINGS_BACKEND_URL: "https://backend.example",
+  };
+  const previous = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]));
+  Object.assign(process.env, env);
+  let imports = 0;
+  try {
+    const result = await runListingsSync({ sources, fetchImpl: async (input, request) => {
+      const url = new URL(input);
+      if (url.hostname === "api.firecrawl.dev") {
+        const internship = JSON.parse(request.body).query.includes("internships");
+        return Response.json({ success: true, data: { web: [{ url: "https://example.com/jobs/" + (internship ? "intern" : "job") }] } });
+      }
+      if (url.hostname === "example.com") {
+        const title = url.pathname.endsWith("/intern") ? "Software Intern" : "Junior Engineer";
+        return new Response('<script type="application/ld+json">' + JSON.stringify({
+          "@type": "JobPosting", title, description: "Work with JavaScript in India.",
+        }) + "</script>", { headers: { "content-type": "text/html" } });
+      }
+      if (url.hostname === "generativelanguage.googleapis.com") {
+        const internship = JSON.parse(request.body).contents[0].parts[0].text.includes("Intern");
+        return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({
+          status: "eligible", type: internship ? "internship" : "job", title: null, cities: [],
+          remote: false, requiredSkills: ["JavaScript"], preferredSkills: [], description: "Work with JavaScript.",
+          deadline: null, deadlineEvidence: null, minExperience: null, duration: null,
+        }) }] } }] });
+      }
+      assert.equal(url.hostname, "backend.example");
+      assert.equal(request.headers.Authorization, "Bearer synthetic-import-token");
+      const body = JSON.parse(request.body);
+      assert.equal(body.dryRun, true);
+      assert.deepEqual(body.listings.map(row => row.type), ["job", "internship"]);
+      assert.ok(body.listings.every(row => row.requiredSkills[0] === "JavaScript" && row.deadline === null));
+      imports++;
+      return Response.json({ inserted: 2, updated: 0, rejected: [] });
+    } });
+    assert.equal(imports, 1);
+    assert.equal(result.inserted, 2);
+    assert.equal(result.dryRun, true);
+    assert.equal(result.jobsShortfall, 24);
+    assert.equal(result.internshipsShortfall, 4);
+  } finally {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
+test("discovery searches approved employer pages before spending credits on broad search", async () => {
+  const queries = [];
+  const result = await collectListings({
+    sources,
+    firecrawl: {
+      async search(query) {
+        queries.push(query);
+        return [{ url: query.includes("site:example.com/jobs/")
+          ? "https://example.com/jobs/official" : "https://aggregator.example/lead" }];
+      },
+      async scrape() { assert.fail("Official fixture contains structured markup"); },
+    },
+    fetchImpl: async () => new Response(
+      '<script type="application/ld+json">{"@type":"JobPosting","title":"Junior engineer","description":"Entry-level software role"}</script>',
+      { headers: { "content-type": "text/html" } },
+    ),
+    extract: async () => ({ status: "eligible", type: "job", description: "Entry-level software role" }),
+  });
+  assert.ok(queries.some(query => query.includes("site:example.com/jobs/") && query.includes("junior software")));
+  assert.ok(queries.some(query => query.includes("site:example.com/jobs/") && query.includes("internships")));
+  assert.ok(queries.every(query => query.includes("site:example.com/jobs/")));
+  assert.equal(result.listings[0].sourceUrl, "https://example.com/jobs/official");
+});
+
+test("discovery tries the first result from each query before the second result", async () => {
+  const scraped = [];
+  let jobQuery = 0;
+  await collectListings({
+    sources,
+    firecrawl: {
+      async search(query) {
+        if (query.includes("internships")) return [];
+        const batch = ++jobQuery;
+        return [1, 2].map(rank => ({ url: `https://example.com/jobs/${batch}-${rank}` }));
+      },
+      async scrape(url) {
+        scraped.push(new URL(url).pathname.split("/").at(-1));
+        return null;
+      },
+    },
+    fetchImpl: async () => new Response("No structured data"),
+  });
+  assert.deepEqual(scraped, ["1-1", "2-1", "3-1", "1-2", "2-2", "3-2"]);
+});
+
+test("Firecrawl quota responses stop requests and preserve the actual reserved credits", async () => {
+  let requests = 0;
+  const client = createFirecrawl({ key: "fixture", fetchImpl: async () => {
+    requests++;
+    return new Response(null, { status: 429 });
+  } });
+  assert.deepEqual(await client.search("fixture"), []);
+  assert.equal(await client.scrape("https://example.com/jobs/fixture"), null);
+  assert.equal(requests, 1);
+  assert.equal(client.reservedCredits, 2);
+  assert.equal(client.quotaStatus, 429);
+});
+
+test("Firecrawl paces the eleventh request per endpoint without consuming extra credits", async () => {
+  let clock = 0;
+  const waits = [];
+  const client = createFirecrawl({ key: "fixture", now: () => clock,
+    sleep: async ms => { waits.push(ms); clock += ms; },
+    fetchImpl: async () => Response.json({ success: true, data: {} }),
+  });
+  for (let i = 0; i < 10; i++) await client.scrape("https://example.com/jobs/fixture");
+  await client.search("fixture");
+  assert.deepEqual(waits, []);
+  await client.scrape("https://example.com/jobs/fixture");
+  assert.deepEqual(waits, [60_100]);
+  assert.equal(client.reservedCredits, 13);
+});
+
+test("a Firecrawl scrape is reused when both searches find the same posting", async () => {
+  const url = "https://example.com/jobs/intern";
+  let scrapes = 0;
+  const result = await collectListings({
+    sources,
+    firecrawl: {
+      async search() { return [{ url }]; },
+      async scrape() {
+        scrapes++;
+        return { metadata: { sourceURL: url, statusCode: 200 }, markdown: "India software internship" };
+      },
+    },
+    fetchImpl: async () => new Response("No structured data"),
+    extract: async (_text, { instruction }) => instruction.includes("Reject internships")
+      ? { status: "ineligible" }
+      : { status: "eligible", type: "internship", title: "Software intern", description: "Fixture" },
+  });
+  assert.equal(scrapes, 1);
+  assert.deepEqual(result.listings.map(item => item.type), ["internship"]);
+});

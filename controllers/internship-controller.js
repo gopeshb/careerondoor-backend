@@ -1,11 +1,11 @@
 const isHttpsUrl = require("../config/https-url");
 const getListingPage = require("../config/listing-page");
+const activeInternships = require("../config/active-listings");
 const Internship = require("../models/Internship")
 const mongoose = require("mongoose")
 const { ObjectId } = mongoose.Types;
 const searchText = (value) => typeof value === 'string' ? value.trim().slice(0, 120) : '';
 const literalRegex = (value) => Array.from(value, char => '.*+?^$()[]{}|\\'.includes(char) ? '\\' + char : char).join('');
-const activeInternships = () => ({ verified: true, last_date: { $gt: new Date() } });
 
 
 exports.getInternships = async (req, res) => {
@@ -60,6 +60,10 @@ exports.getInternships = async (req, res) => {
       { $limit: limit },
       {
         $project: {
+          applicationDeadline: 1,
+          expiresAt: 1,
+          lastVerifiedAt: 1,
+          sourceUrl: 1,
           _id: 1,
           role: 1,
           country: 1,
@@ -137,12 +141,16 @@ exports.getInternshipById = async (req, res) => {
           cities: 1,
           remote: 1,
           skills_required: 1,
+          preferredSkills: 1,
           min_stipend: 1,
           max_stipend: 1,
           currency: 1,
           duration: 1,
           applylink: 1,
           last_date: 1,
+          applicationDeadline: 1,
+          expiresAt: 1,
+          sourceUrl: 1,
           description: 1,
           verified: 1,
           createdAt: 1,
@@ -462,6 +470,9 @@ exports.getInternshipsForVerification = async (req, res) => {
           duration: 1,
           applylink: 1,
           last_date: 1,
+          applicationDeadline: 1,
+          expiresAt: 1,
+          sourceUrl: 1,
           description: 1,
           verified: 1,
           createdAt: 1,

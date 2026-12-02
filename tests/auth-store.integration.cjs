@@ -17,6 +17,7 @@ const User = require("../models/User");
 const Company = require("../models/Company");
 const Job = require("../models/Job");
 const Internship = require("../models/Internship");
+const { importListings } = require("../services/listingImportClient");
 
 async function main() {
   assert.ok(process.env.TEST_MONGO_URL, "Set TEST_MONGO_URL to a MongoDB test server");
@@ -175,6 +176,115 @@ async function main() {
     assert.deepEqual(listing.internships.map(item => item._id), [String(published._id)]);
     assert.equal(listing.internships[0].company.name, company.name);
     assert.equal((await fetch(baseUrl + "/api/internships/" + pending._id)).status, 404);
+
+    const importToken = randomBytes(32).toString("hex");
+    process.env.LISTINGS_IMPORT_TOKEN = importToken;
+    const deadline = new Date(Date.now() + 10 * 86400000).toISOString().slice(0, 10);
+    const imported = ["job", "internship"].flatMap(type => [null, deadline].map(value => {
+      const url = `https://example.com/careers/${type}-${value ?? "fallback"}`;
+      return { type, title: "Expiry integration fixture", company: company.name,
+        sourceUrl: url, applyUrl: url, description: "Integration fixture", deadline: value,
+        requiredSkills: ["JavaScript"], preferredSkills: ["TypeScript"] };
+    }));
+    const response = await fetch(baseUrl + "/api/internal/listings/import", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + importToken, "Content-Type": "application/json" },
+      body: JSON.stringify({ listings: imported }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).inserted, 4);
+
+    for (const [route, Model] of [["jobs", Job], ["internships", Internship]]) {
+      const filter = { sourceKey: { $exists: true } };
+      const fallback = await Model.findOne({ ...filter, applicationDeadline: null }).lean();
+      const explicit = await Model.findOne({ ...filter, applicationDeadline: { $ne: null } }).lean();
+      assert.equal(fallback.expiresAt - fallback.firstSeenAt, 5 * 86400000);
+      assert.ok(explicit.applicationDeadline > explicit.expiresAt);
+      await Model.updateMany(filter, { $set: { expiresAt: new Date(0) } });
+      const visible = await fetch(baseUrl + `/api/${route}?keyword=Expiry`);
+      assert.equal(visible.status, 200);
+      assert.deepEqual((await visible.json())[route].map(row => row._id), [String(explicit._id)]);
+      assert.equal((await fetch(baseUrl + `/api/${route}/${fallback._id}`)).status, 404);
+      const detail = await fetch(baseUrl + `/api/${route}/${explicit._id}`);
+      assert.equal(detail.status, 200);
+      const listing = await detail.json();
+      assert.deepEqual(listing.skills_required, ["JavaScript"]);
+      assert.deepEqual(listing.preferredSkills, ["TypeScript"]);
+    }
+
+    const dailyListings = [["job", 25], ["internship", 5]].flatMap(([type, count]) =>
+      Array.from({ length: count }, (_, index) => {
+        const url = `https://example.com/careers/daily-${type}-${index}`;
+        return { type, title: `Daily import fixture ${index}`, company: company.name,
+          sourceUrl: url, applyUrl: url, description: "Daily import integration fixture" };
+      })
+    );
+    const syncDailyListings = () => importListings({
+      backendUrl: baseUrl, token: importToken, listings: dailyListings, dryRun: false,
+    });
+    const dailyResult = await syncDailyListings();
+    assert.deepEqual(dailyResult, { inserted: 30, updated: 0, rejected: [], failedBatches: [] });
+    const replayResult = await syncDailyListings();
+    assert.deepEqual(replayResult, { inserted: 0, updated: 30, rejected: [], failedBatches: [] });
+    for (const [route, count] of [["jobs", 25], ["internships", 5]]) {
+      const results = await fetch(baseUrl + `/api/${route}?keyword=Daily+import+fixture&limit=30`);
+      assert.equal(results.status, 200);
+      assert.equal((await results.json())[route].length, count);
+    }
+
+    const triggerToken = randomBytes(32).toString("hex");
+    process.env.SYNC_TRIGGER_TOKEN = triggerToken;
+    process.env.FIRECRAWL_API_KEY = "local-integration-fixture";
+    process.env.GEMINI_API_KEY = "local-integration-fixture";
+    const networkFetch = global.fetch;
+    const triggeredListingUrl = "https://example.com/careers/triggered-job";
+    let providerRequests = 0;
+    global.fetch = async (input, options) => {
+      const url = new URL(input);
+      if (url.hostname === "api.firecrawl.dev") {
+        providerRequests++;
+        if (url.pathname.endsWith("/scrape")) {
+          return Response.json({ success: true, data: {
+            markdown: "New Fixture Employer is hiring a junior JavaScript developer in India. Apply now.",
+            metadata: { statusCode: 200, sourceURL: triggeredListingUrl },
+          } });
+        }
+        const internship = JSON.parse(options.body).query.includes("internships");
+        return Response.json({ success: true, data: { web: internship ? [] : [{ url: triggeredListingUrl }] } });
+      }
+      if (url.hostname === "generativelanguage.googleapis.com") {
+        return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({
+          status: "eligible", type: "job", title: "Triggered job fixture", cities: ["Delhi"], remote: false,
+          company: "New Fixture Employer", companyEvidence: "New Fixture Employer is hiring", applicationEvidence: "Apply now.",
+          requiredSkills: ["JavaScript"], preferredSkills: [], description: "Work with JavaScript.",
+          deadline: null, deadlineEvidence: null, minExperience: 0, duration: null,
+        }) }] } }] });
+      }
+      return networkFetch(input, options);
+    };
+    try {
+      const trigger = token => networkFetch(baseUrl + "/api/internal/listings/sync", {
+        method: "POST", headers: { Authorization: "Bearer " + token },
+      });
+      assert.equal((await trigger("invalid")).status, 401);
+      const triggers = await Promise.all([trigger(triggerToken), trigger(triggerToken)]);
+      assert.deepEqual(triggers.map(result => result.status).sort(), [200, 202]);
+      const filter = { sourceUrl: triggeredListingUrl };
+      let saved;
+      const timeout = Date.now() + 5000;
+      while (!saved && Date.now() < timeout) {
+        saved = await Job.findOne(filter).lean();
+        if (!saved) await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.ok(saved, "The accepted trigger must save the extracted listing");
+      assert.deepEqual(saved.skills_required, ["JavaScript"]);
+      assert.equal((await Company.findById(saved.companyId)).name, "New Fixture Employer");
+      assert.equal((await Company.findById(saved.companyId)).verified, false);
+      assert.equal(await Job.countDocuments(filter), 1);
+      assert.equal(providerRequests, 6);
+    } finally {
+      global.fetch = networkFetch;
+    }
 
     for (let attempt = 0; attempt < 3; attempt++) {
       await post("login", { email, password: "incorrect" }, 400);

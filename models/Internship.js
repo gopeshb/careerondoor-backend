@@ -2,6 +2,13 @@ const mongoose = require('mongoose');
 
 const InternshipSchema = new mongoose.Schema(
   {
+    sourceKey: String,
+    sourceUrl: String,
+    firstSeenAt: Date,
+    expiresAt: Date,
+    applicationDeadline: { type: Date, default: undefined },
+    lastVerifiedAt: Date,
+    preferredSkills: [String],
     role: { type: String, required: true, trim: true },
     country: { type: String, required: true, trim: true },
     cities: { type: [{ type: String, trim: true }], default: [] },
@@ -16,7 +23,7 @@ const InternshipSchema = new mongoose.Schema(
     userId: {
       type: mongoose.Types.ObjectId,
       ref: 'User',
-      required: true,
+      required() { return !(this.sourceKey || this.getFilter?.().sourceKey); },
       index: true,
     },
     min_stipend: { type: Number, min: 0 },
@@ -31,9 +38,9 @@ const InternshipSchema = new mongoose.Schema(
       },
     },
     currency: { type: String, trim: true, default: 'INR' },
-    duration: { type: Number, required: true, min: 1 },
+    duration: { type: Number, required() { return !(this.sourceKey || this.getFilter?.().sourceKey); }, min: 1 },
     applylink: { type: String, required: true, trim: true },
-    last_date: { type: Date, required: true },
+    last_date: { type: Date, required() { return !(this.sourceKey || this.getFilter?.().sourceKey); } },
     description: { type: String, required: true, trim: true, maxlength: 250 },
     verified: { type: Boolean, default: false },
   },
@@ -42,6 +49,8 @@ const InternshipSchema = new mongoose.Schema(
 
 InternshipSchema.index({ last_date: 1 }, { expireAfterSeconds: 0 });
 InternshipSchema.index({ verified: 1, last_date: 1 });
+InternshipSchema.index({ sourceKey: 1 }, { unique: true, sparse: true });
+InternshipSchema.index({ verified: 1, expiresAt: 1 });
 
 const Internship = mongoose.model('Internship', InternshipSchema);
 module.exports = Internship;

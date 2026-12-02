@@ -13,6 +13,7 @@ COPY controllers ./controllers
 COPY middlewares ./middlewares
 COPY models ./models
 COPY routes ./routes
+COPY services ./services
 
 USER node
 EXPOSE 5000

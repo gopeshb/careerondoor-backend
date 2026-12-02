@@ -2,6 +2,13 @@ const mongoose = require("mongoose");
 
 const JobSchema = new mongoose.Schema(
   {
+    sourceKey: String,
+    sourceUrl: String,
+    firstSeenAt: Date,
+    expiresAt: Date,
+    applicationDeadline: { type: Date, default: undefined },
+    lastVerifiedAt: Date,
+    preferredSkills: [String],
     role: { type: String, required: true, trim: true },
     min_experience: { type: Number, min: 0, default: 0 },
     max_experience: { 
@@ -27,14 +34,14 @@ const JobSchema = new mongoose.Schema(
     userId: { 
       type: mongoose.Types.ObjectId, 
       ref: "User", 
-      required: true, 
+      required() { return !(this.sourceKey || this.getFilter?.().sourceKey); },
       index: true 
     },
     min_salary: { type: Number, min: 0 },
     max_salary: { type: Number, min: 0 },
     currency: { type: String, trim: true, default: "INR" },
     applylink: { type: String, required: true, trim: true },
-    last_date: { type: Date, required: true },
+    last_date: { type: Date, required() { return !(this.sourceKey || this.getFilter?.().sourceKey); } },
     description: { type: String, required: true, trim: true, maxlength: 250 },
     verified: { type: Boolean, default: false },
   },
@@ -44,6 +51,8 @@ const JobSchema = new mongoose.Schema(
 // TTL index for automatic job deletion after the last date
 JobSchema.index({ last_date: 1 }, { expireAfterSeconds: 0 });
 JobSchema.index({ verified: 1, last_date: 1 });
+JobSchema.index({ sourceKey: 1 }, { unique: true, sparse: true });
+JobSchema.index({ verified: 1, expiresAt: 1 });
 
 const Job = mongoose.model("Job", JobSchema);
 module.exports = Job;

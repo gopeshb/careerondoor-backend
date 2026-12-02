@@ -75,6 +75,8 @@ app.use("/auth", authRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/reviews", reviewRoutes);
 app.use("/api/companies", companyRoutes);
+app.use("/api/internal/listings/import", require("./routes/listingImportRoutes"));
+app.use("/api/internal/listings/sync", require("./routes/listingSyncRoutes"));
 app.use("/api/jobs", jobRoutes);
 app.use("/api/internships", internshipRoutes);
 
