@@ -169,8 +169,8 @@ async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, ext
         publishedUrls.add(finalUrl.href);
         accepted++;
       } catch (error) {
-        if ([401, 403].includes(error.status) ||
-            (stage === "gemini-extraction" && [400, 404].includes(error.status))) {
+        if (error.status === 401 ||
+            (stage === "gemini-extraction" && [400, 403, 404].includes(error.status))) {
           error.syncStage = stage;
           throw error;
         }

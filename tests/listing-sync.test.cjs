@@ -390,10 +390,11 @@ test("a rejected scrape URL does not abort discovery of later postings", async (
     firecrawl: {
       async search(query) {
         if (query.includes("internships")) return [];
-        return ["broken", "valid"].map(slug => ({ url: `https://example.com/jobs/${slug}` }));
+        return ["broken", "forbidden", "valid"].map(slug => ({ url: `https://example.com/jobs/${slug}` }));
       },
       async scrape(url) {
         if (url.endsWith("/broken")) throw Object.assign(new Error("Rejected URL"), { status: 400 });
+        if (url.endsWith("/forbidden")) throw Object.assign(new Error("Forbidden URL"), { status: 403 });
         return { metadata: { sourceURL: url, statusCode: 200 }, markdown: "Example is hiring. Apply here." };
       },
     },
@@ -401,7 +402,8 @@ test("a rejected scrape URL does not abort discovery of later postings", async (
       applicationEvidence: "Apply here.", description: "Example fixture" }),
   });
   assert.equal(result.listings.length, 1);
-  assert.deepEqual(result.failures, [{ type: "job", stage: "firecrawl-scrape", source: "example.com", status: 400 }]);
+  assert.deepEqual(result.failures, [400, 403].map(status =>
+    ({ type: "job", stage: "firecrawl-scrape", source: "example.com", status })));
 });
 
 test("the sync route records failure, allows one retry, and exposes the final result", async t => {
