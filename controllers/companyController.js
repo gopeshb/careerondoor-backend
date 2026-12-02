@@ -1,32 +1,35 @@
+const isHttpsUrl = require("../config/https-url");
 const Company = require("../models/Company");
 const Review = require("../models/Review");
 
 
+const literalRegex = (search) => Array.from(search, char =>
+  ".*+?^$()[]{}|\\".includes(char) ? "\\" + char : char
+).join("");
+
 // Get a company by ID
 exports.getAllCompanyNamesAndIds = async (req, res) => {
   try {
-    const searchQuery = req.query.search || ""
-    let query = {}
-
-    // If search query is provided, use case-insensitive regex search
-    if (searchQuery) {
-      query = {
-        name: { $regex: searchQuery, $options: "i" },
-      }
+    const { search = "", page: rawPage = "1", limit: rawLimit = "100" } = req.query
+    const page = Number(rawPage)
+    const requestedLimit = Number(rawLimit)
+    if (typeof search !== "string" || search.trim().length > 120 ||
+        typeof rawPage !== "string" || typeof rawLimit !== "string" ||
+        !Number.isSafeInteger(page) || page < 1 || page > 100000 ||
+        !Number.isSafeInteger(requestedLimit) || requestedLimit < 1) {
+      return res.status(400).json({ message: "Invalid company search or pagination" })
     }
 
-    // Fetch companies with pagination
-    const limit = Number.parseInt(req.query.limit) || 100
-    const page = Number.parseInt(req.query.page) || 1
-    const skip = (page - 1) * limit
-
-    const companies = await Company.find(query, { _id: 1, name: 1 })
-      .sort({ name: 1 }) // Sort alphabetically
-      .skip(skip)
-      .limit(limit)
-
-    // Get total count for pagination info
-    const total = await Company.countDocuments(query)
+    const limit = Math.min(requestedLimit, 100)
+    const query = search.trim() ? { name: { $regex: literalRegex(search.trim()), $options: "i" } } : {}
+    const [companies, total] = await Promise.all([
+      Company.find(query, { _id: 1, name: 1 })
+        .sort({ name: 1, _id: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      Company.countDocuments(query),
+    ])
 
     res.status(200).json({
       companies,
@@ -81,6 +84,7 @@ exports.getTopCompaniesByRating = async (req, res) => {
       } // Project required fields
     ]);
 
+    res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
     res.json(companies);
   } catch (error) {
     res.status(500).json({ message: "Server error", error });
@@ -178,15 +182,14 @@ exports.getTopCompaniesByWorkEnv = async (req, res) => {
 
 exports.searchCompanies = async (req, res) => {
   try {
-    const { search } = req.query;
-    if (!search) {
-      return res.status(400).json({ message: "Search query is required" });
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    if (!search || search.length > 120) {
+      return res.status(400).json({ message: "Search query must contain 1 to 120 characters" });
     }
 
-    // Case-insensitive search using regex
     const companies = await Company.find({
-      name: { $regex: search, $options: "i" }
-    }).limit(10); // Limit to 10 results
+      name: { $regex: literalRegex(search), $options: "i" },
+    }).limit(10);
 
     res.json(companies);
   } catch (error) {
@@ -273,8 +276,7 @@ exports.addCompany = async (req, res) => {
     }
 
     // Validate website as HTTPS
-    const httpsRegex = /^https:\/\/[^\s/$.?#].[^\s]*$/;
-    if (!httpsRegex.test(sanitizedWebsite)) {
+    if (!isHttpsUrl(sanitizedWebsite)) {
       return res.status(400).json({ message: "Website must be a valid HTTPS URL", example: "https://example.com" });
     }
 

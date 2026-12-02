@@ -1,22 +1,27 @@
+const isHttpsUrl = require("../config/https-url");
 const getListingPage = require("../config/listing-page");
 const Internship = require("../models/Internship")
 const mongoose = require("mongoose")
 const { ObjectId } = mongoose.Types;
-// Get all internships with filtering, searching, and pagination
+const searchText = (value) => typeof value === 'string' ? value.trim().slice(0, 120) : '';
+const literalRegex = (value) => Array.from(value, char => '.*+?^$()[]{}|\\'.includes(char) ? '\\' + char : char).join('');
+const activeInternships = () => ({ verified: true, last_date: { $gt: new Date() } });
 
 
 exports.getInternships = async (req, res) => {
   try {
-    const page = Number.parseInt(req.query.page) || 1;
-    const limit = Number.parseInt(req.query.limit) || 10;
+    const page = Number(req.query.page ?? 1);
+    const requestedLimit = Number(req.query.limit ?? 10);
+    if (!Number.isSafeInteger(page) || page < 1 || page > 100000 ||
+        !Number.isSafeInteger(requestedLimit) || requestedLimit < 1) {
+      return res.status(400).json({ message: "Page and limit must be positive integers." });
+    }
+    const limit = Math.min(100, requestedLimit);
     const skip = (page - 1) * limit;
+    const query = activeInternships();
 
-    // Base query
-    const query = {};
-
-    // Keyword search (role, skills, description)
-    if (req.query.keyword) {
-      const keyword = req.query.keyword.trim();
+    const keyword = literalRegex(searchText(req.query.keyword));
+    if (keyword) {
       query.$or = [
         { role: { $regex: keyword, $options: 'i' } },
         { skills_required: { $elemMatch: { $regex: keyword, $options: 'i' } } },
@@ -33,12 +38,14 @@ exports.getInternships = async (req, res) => {
     }
 
     // Location filter (case-insensitive)
-    if (req.query.country) {
-      query.country = { $regex: `^${req.query.country.trim()}$`, $options: 'i' };
+    const country = searchText(req.query.country);
+    if (country && country !== "all") {
+      query.country = { $regex: `^${literalRegex(country)}$`, $options: 'i' };
     }
 
-    if (req.query.city) {
-      query.cities = { $regex: `^${req.query.city.trim()}$`, $options: 'i' };
+    const city = searchText(req.query.city);
+    if (city && city !== "all") {
+      query.cities = { $regex: `^${literalRegex(city)}$`, $options: 'i' };
     }
 
     // Remote filter
@@ -46,35 +53,9 @@ exports.getInternships = async (req, res) => {
       query.remote = true;
     }
 
-    // Aggregation pipeline
-    // Apply listing-only filters before joining company data.
     const { $or: keywordFilters, ...listingFilters } = query;
-    const aggregationPipeline = [
-      { $match: listingFilters },
-      {
-        $lookup: {
-          from: 'companies',
-          localField: 'companyId',
-          foreignField: '_id',
-          as: 'companyDetails',
-        },
-      },
-      { $unwind: '$companyDetails' },
-    ];
-
-    // Add company name search if keyword is provided
-    if (keywordFilters) {
-      aggregationPipeline.push({
-        $match: { $or: [
-          ...keywordFilters,
-          { 'companyDetails.name': { $regex: req.query.keyword.trim(), $options: 'i' } },
-        ] },
-      });
-    }
-
-
     const pageStages = [
-      { $sort: { createdAt: -1 } },
+      { $sort: { createdAt: -1, _id: -1 } },
       { $skip: skip },
       { $limit: limit },
       {
@@ -106,7 +87,9 @@ exports.getInternships = async (req, res) => {
       }
     ];
 
-    const { items: internships, total: totalInternships } = await getListingPage(Internship, aggregationPipeline, pageStages, limit);
+    const { items: internships, total: totalInternships } = await getListingPage(Internship, {
+      listingFilters, keywordFilters, keyword, pageStages,
+    });
 
     const response = {
       internships,
@@ -136,7 +119,7 @@ exports.getInternshipById = async (req, res) => {
 
     // Aggregation to join company details
     const internship = await Internship.aggregate([
-      { $match: { _id: new ObjectId(internshipId) } },
+      { $match: { _id: new ObjectId(internshipId), ...activeInternships() } },
       {
         $lookup: {
           from: "companies",
@@ -191,15 +174,15 @@ exports.getInternshipById = async (req, res) => {
 
 exports.getLocations = async (req, res) => {
   try {
-    // Get distinct countries
-    const countries = await Internship.distinct("country", { verified: true });
-    
-    // Get distinct cities across all internships
-    const cities = await Internship.distinct("cities", { verified: true });
-    
+    const [countries, cities] = await Promise.all([
+      Internship.distinct("country", activeInternships()),
+      Internship.distinct("cities", activeInternships()),
+    ]);
+
     // Filter out any null or empty values
     const filteredCities = cities.flat().filter(city => city && city.trim() !== '');
     
+    res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
     res.json({
       countries: countries.sort(),
       cities: [...new Set(filteredCities)].sort() // Remove duplicates and sort
@@ -282,8 +265,7 @@ exports.createInternship = async (req, res) => {
       });
     }
 
-    const urlRegex = /^https:\/\/[^\s/$.?#].[^\s]*$/;
-    if (!urlRegex.test(applylink)) {
+    if (!isHttpsUrl(applylink)) {
       return res.status(400).json({
         message: "Invalid application link",
         errors: [{ field: "applylink", message: "Must be a valid URL" }],

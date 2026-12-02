@@ -13,11 +13,11 @@ const {
   addCompany
 } = require("../controllers/companyController");
 
-const { protect } = require("../middlewares/authMiddleware");
+const { protect, requireAdmin } = require("../middlewares/authMiddleware");
 // Get a company by ID
 router.get("/names-and-ids", getAllCompanyNamesAndIds);
 
-router.get("/verify", getAllNotVerifiedCompanies);
+router.get("/verify", protect, requireAdmin, getAllNotVerifiedCompanies);
 // Get top 4 companies by average rating
 router.get("/top/rating", getTopCompaniesByRating);
 
@@ -34,9 +34,9 @@ router.get("/top/work-environment", getTopCompaniesByWorkEnv);
 router.get("/", searchCompanies);
 
  // Delete a company by ID
-router.delete("/:id", protect ,deleteCompany);    
+router.delete("/:id", protect, requireAdmin, deleteCompany);
 // update verify          
-router.put("/verify/:id/", protect ,verifyCompany);
+router.put("/verify/:id/", protect, requireAdmin, verifyCompany);
 
 router.post("/",protect, addCompany);
 

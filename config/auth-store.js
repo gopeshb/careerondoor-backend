@@ -20,6 +20,24 @@ async function get(key) {
   return record?.value ?? null;
 }
 
+async function replaceIfCurrent(key, currentValue, duration, value) {
+  const now = new Date();
+  const result = await AuthState.updateOne(
+    { _id: key, value: currentValue, expiresAt: { $gt: now } },
+    { $set: { value, expiresAt: new Date(now.getTime() + duration * 1000) } }
+  );
+  return result.matchedCount === 1;
+}
+
+async function removeIfCurrent(key, currentValue) {
+  const result = await AuthState.deleteOne({
+    _id: key,
+    value: currentValue,
+    expiresAt: { $gt: new Date() },
+  });
+  return result.deletedCount === 1;
+}
+
 async function remove(key) {
   await AuthState.deleteOne({ _id: key });
 }
@@ -52,4 +70,4 @@ function makeLimiter({ keyPrefix, points, duration }) {
   };
 }
 
-module.exports = { set, get, remove, makeLimiter };
+module.exports = { set, get, replaceIfCurrent, removeIfCurrent, remove, makeLimiter };

@@ -5,7 +5,7 @@ const { protect } = require("../middlewares/authMiddleware");
 const router = express.Router();
 
 router.get("/", protect,reviewController.getReviews);
-router.get("/:id", reviewController.getReviewById);
+router.get("/:id", protect, reviewController.getReviewById);
 
 // 👇 Authentication required for adding, updating, and deleting reviews
 router.post("/", protect, reviewController.addReviewToCompany);

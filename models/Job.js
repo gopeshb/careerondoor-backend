@@ -43,6 +43,7 @@ const JobSchema = new mongoose.Schema(
 
 // TTL index for automatic job deletion after the last date
 JobSchema.index({ last_date: 1 }, { expireAfterSeconds: 0 });
+JobSchema.index({ verified: 1, last_date: 1 });
 
 const Job = mongoose.model("Job", JobSchema);
 module.exports = Job;

@@ -5,13 +5,7 @@ const Company = require("../models/Company");
 // Get all reviews
 exports.getReviews = async (req, res) => {
   try {
-    const { userId } = req.query; // Frontend se userId aayegi query params me
-
-    if (!userId) {
-      return res.status(400).json({ message: "User ID is required" });
-    }
-
-    const reviews = await Review.find({ userId }) // User ke saare reviews fetch karna
+    const reviews = await Review.find({ userId: req.user.id })
       .populate({
         path: "companyId",
         select: "name website", // Company ke sirf name aur website select karna
@@ -34,7 +28,7 @@ exports.getReviewById = async (req, res) => {
       return res.status(400).json({ message: "Invalid review ID" });
     }
 
-    const review = await Review.findById(id)
+    const review = await Review.findOne({ _id: id, userId: req.user.id })
       .populate("companyId", "name website"); // Populate company name and website
 
     if (!review) {
@@ -55,7 +49,7 @@ exports.updateReviewInCompany = async (req, res) => {
     const { workEnv, jobSec, salary, rating } = req.body;
 
     // Old review fetch karna
-    const oldReview = await Review.findById(reviewId);
+    const oldReview = await Review.findOne({ _id: reviewId, userId: req.user.id });
     if (!oldReview) {
       return res.status(404).json({ message: "Review not found" });
     }
@@ -223,7 +217,7 @@ exports.deleteReviewInCompany = async (req, res) => {
     const { reviewId } = req.params;
 
     // Review fetch karna
-    const review = await Review.findById(reviewId);
+    const review = await Review.findOne({ _id: reviewId, userId: req.user.id });
     if (!review) {
       return res.status(404).json({ message: "Review not found" });
     }

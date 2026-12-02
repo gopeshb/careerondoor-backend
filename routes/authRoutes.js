@@ -3,6 +3,11 @@ const router = express.Router()
 const authController = require("../controllers/authController")
 
 // Auth routes
+router.use((req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
+
 router.post("/register", authController.register)
 router.post("/verify-otp", authController.verifyOTP)
 router.post("/resend-otp", authController.resendOTP) // New route for resending OTP

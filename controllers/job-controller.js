@@ -1,5 +1,7 @@
+const isHttpsUrl = require("../config/https-url");
 const getListingPage = require("../config/listing-page");
 const Job = require("../models/Job")
+const User = require("../models/User")
 const mongoose = require("mongoose")
 const { ObjectId } = mongoose.Types
 const searchText = (value) => typeof value === 'string' ? value.trim().slice(0, 120) : '';
@@ -53,32 +55,7 @@ exports.getJobs = async (req, res) => {
       query.remote = req.query.remote === 'true';
     }
 
-    // Apply listing-only filters before joining company data.
     const { $or: keywordFilters, ...listingFilters } = query;
-    const aggregationPipeline = [
-      { $match: listingFilters },
-      {
-        $lookup: {
-          from: 'companies',
-          localField: 'companyId',
-          foreignField: '_id',
-          as: 'companyDetails',
-        },
-      },
-      { $unwind: '$companyDetails' },
-    ];
-
-    if (keywordFilters) {
-      aggregationPipeline.push({
-        $match: { $or: [
-          ...keywordFilters,
-          { 'companyDetails.name': { $regex: keyword, $options: 'i' } },
-        ] },
-      });
-    }
-
-
-
     const pageStages = [
       { $sort: { createdAt: -1, _id: -1 } },
       { $skip: skip },
@@ -115,7 +92,9 @@ exports.getJobs = async (req, res) => {
       }
     ];
 
-    const { items: jobs, total: totalJobs } = await getListingPage(Job, aggregationPipeline, pageStages, limit);
+    const { items: jobs, total: totalJobs } = await getListingPage(Job, {
+      listingFilters, keywordFilters, keyword, pageStages,
+    });
 
     const response = {
       jobs,
@@ -146,6 +125,7 @@ exports.getLocations = async (req, res) => {
     ));
     const countries = Object.keys(citiesByCountry);
     const cities = [...new Set(Object.values(citiesByCountry).flat())].sort();
+    res.set("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
     res.json({ countries, cities, citiesByCountry });
   } catch (err) {
     console.error("Error fetching locations:", err);
@@ -165,7 +145,7 @@ exports.getJobById = async (req, res) => {
 
     // Use aggregation to get job with company details
     const job = await Job.aggregate([
-      { $match: { _id: new ObjectId(jobId) } },
+      { $match: { _id: new ObjectId(jobId), ...activeJobs() } },
       {
         $lookup: {
           from: "companies",
@@ -320,8 +300,7 @@ exports.createJob = async (req, res) => {
     }
 
     // Validate URL format for applylink
-    const urlRegex =  /^https:\/\/[^\s/$.?#].[^\s]*$/;
-    if (!urlRegex.test(applylink)) {
+    if (!isHttpsUrl(applylink)) {
       return res.status(400).json({
         message: "Invalid application link",
         errors: [
@@ -487,17 +466,22 @@ exports.updateJob = async (req, res) => {
       return res.status(400).json({ message: "Invalid job ID format" })
     }
 
-    const job = await Job.findById(jobId)
-
-    if (!job) {
-      return res.status(404).json({ message: "Job not found" })
+    const filter = { _id: jobId, userId: req.user.id }
+    const editableFields = [
+      "role", "min_experience", "max_experience", "country", "cities", "remote",
+      "skills_required", "companyId", "min_salary", "max_salary", "currency",
+      "applylink", "last_date", "description",
+    ]
+    const updateData = Object.fromEntries(
+      editableFields.filter(field => Object.hasOwn(req.body, field)).map(field => [field, req.body[field]])
+    )
+    if (!Object.keys(updateData).length) {
+      return res.status(400).json({ message: "No editable job fields supplied" })
     }
 
-    // Check if user has permission to update this job
-    // This depends on your auth system - implement as needed
-
-    // Update job fields
-    const updateData = { ...req.body }
+    if (Object.hasOwn(updateData, "applylink") && !isHttpsUrl(updateData.applylink)) {
+      return res.status(400).json({ message: "Application link must be a valid HTTPS URL" })
+    }
 
     // Handle arrays properly
     if (updateData.cities && !Array.isArray(updateData.cities)) {
@@ -509,7 +493,14 @@ exports.updateJob = async (req, res) => {
     }
 
     // Update the job
-    const updatedJob = await Job.findByIdAndUpdate(jobId, { $set: updateData }, { new: true, runValidators: true })
+    const options = { new: true, runValidators: true }
+    let updatedJob = await Job.findOneAndUpdate(filter, { $set: { ...updateData, verified: false } }, options)
+    if (!updatedJob && await User.exists({ _id: req.user.id, admin: true })) {
+      updatedJob = await Job.findByIdAndUpdate(jobId, { $set: updateData }, options)
+    }
+    if (!updatedJob) {
+      return res.status(404).json({ message: "Job not found" })
+    }
 
     res.json({
       message: "Job updated successfully",

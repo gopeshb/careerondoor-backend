@@ -1,12 +1,13 @@
 const User = require("../models/User");
 const jwt = require("jsonwebtoken");
+const getSessionKey = require("../config/session-key");
 const bcrypt = require("bcryptjs");
-const otpGenerator = require("otp-generator");
 const nodemailer = require("nodemailer");
 const winston = require("winston");
 const authStore = require("../config/auth-store");
 const validator = require("validator");
 require("dotenv").config();
+const frontendOrigin = require("../config/frontend-origin");
 const crypto = require("crypto");
 
 // Configure logger
@@ -18,8 +19,10 @@ const logger = winston.createLogger({
   ),
   transports: [
     new winston.transports.Console(),
-    new winston.transports.File({ filename: "error.log", level: "error" }),
-    new winston.transports.File({ filename: "combined.log" }),
+    ...(process.env.NODE_ENV === "production" ? [] : [
+      new winston.transports.File({ filename: "error.log", level: "error" }),
+      new winston.transports.File({ filename: "combined.log" }),
+    ]),
   ],
 });
 
@@ -37,10 +40,12 @@ class AppError extends Error {
 // OTP and reset token configuration
 const OTP_EXPIRY_TIME = 10 * 60; // 10 minutes in seconds
 const OTP_LENGTH = 6;
+const PENDING_REGISTRATION_DURATION = 30 * 60;
 const RESET_TOKEN_EXPIRY = 30 * 60; // 30 minutes in seconds
 
 // Rate limiter configurations
 const RATE_LIMIT_POINTS = 3;
+const EMAIL_ACTION_IP_LIMIT = 30;
 const RATE_LIMIT_DURATION = 30 * 60; // 30 minutes in seconds
 
 // OTP rate limiters (email and IP-based)
@@ -52,7 +57,7 @@ const otpEmailLimiter = authStore.makeLimiter({
 
 const otpIpLimiter = authStore.makeLimiter({
   keyPrefix: "rl:otp:ip",
-  points: RATE_LIMIT_POINTS,
+  points: EMAIL_ACTION_IP_LIMIT,
   duration: RATE_LIMIT_DURATION,
 });
 
@@ -65,7 +70,7 @@ const resendOtpEmailLimiter = authStore.makeLimiter({
 
 const resendOtpIpLimiter = authStore.makeLimiter({
   keyPrefix: "rl:resendotp:ip",
-  points: RATE_LIMIT_POINTS,
+  points: EMAIL_ACTION_IP_LIMIT,
   duration: RATE_LIMIT_DURATION,
 });
 
@@ -78,7 +83,7 @@ const passwordResetEmailLimiter = authStore.makeLimiter({
 
 const passwordResetIpLimiter = authStore.makeLimiter({
   keyPrefix: "rl:pwreset:ip",
-  points: RATE_LIMIT_POINTS,
+  points: EMAIL_ACTION_IP_LIMIT,
   duration: RATE_LIMIT_DURATION,
 });
 
@@ -91,7 +96,7 @@ const loginEmailLimiter = authStore.makeLimiter({
 
 const loginIpLimiter = authStore.makeLimiter({
   keyPrefix: "rl:login:ip",
-  points: RATE_LIMIT_POINTS,
+  points: 60,
   duration: RATE_LIMIT_DURATION,
 });
 
@@ -99,7 +104,13 @@ const loginIpLimiter = authStore.makeLimiter({
 let transporter;
 try {
   transporter = nodemailer.createTransport({
-    service: "gmail",
+    ...(process.env.SMTP_HOST
+      ? { host: process.env.SMTP_HOST, port: Number(process.env.SMTP_PORT || 587),
+          secure: Number(process.env.SMTP_PORT) === 465 }
+      : { service: "gmail" }),
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000,
     auth: {
       user: process.env.EMAIL_USER,
       pass: process.env.EMAIL_PASS,
@@ -111,27 +122,53 @@ try {
 }
 
 // Helper: Validate email format
-const isValidEmail = (email) => validator.isEmail(email);
+const isValidEmail = (email) => typeof email === "string" && validator.isEmail(email);
+const normalizeEmail = (email) => typeof email === "string" ? email.trim().toLowerCase() : "";
 
-// Helper: Generate and store OTP in MongoDB
-const generateAndStoreOTP = async (email, userData = null) => {
-  const otp = otpGenerator.generate(OTP_LENGTH, {
-    digits: true,
-    alphabets: false,
-    specialChars: false,
-    upperCaseAlphabets: false,
-    lowerCaseAlphabets: false,
-  });
-  const expiryTime = Date.now() + OTP_EXPIRY_TIME * 1000;
+const verifyOtpLimiter = authStore.makeLimiter({
+  keyPrefix: "rl:verifyotp:email",
+  points: 8,
+  duration: OTP_EXPIRY_TIME,
+});
+
+const sessionCookieOptions = {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === "production",
+  sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+};
+
+function getVerificationCode(email, data) {
+  // Pending codes from before deployment remain usable until they expire.
+  if (!data.otpNonce) return data.otp;
+
+  const digest = crypto.createHmac("sha256", getSessionKey())
+    .update("careerondoor:registration-otp:v1\0")
+    .update(email)
+    .update("\0")
+    .update(data.otpNonce)
+    .digest();
+  return String(digest.readUInt32BE() % (10 ** OTP_LENGTH)).padStart(OTP_LENGTH, "0");
+}
+
+const generateAndStoreOTP = async (email, userData, currentValue) => {
   const otpData = {
-    ...(userData || {}),
-    otp,
-    expiryTime,
+    ...userData,
+    otpNonce: crypto.randomBytes(24).toString("hex"),
+    expiryTime: Date.now() + OTP_EXPIRY_TIME * 1000,
   };
+  delete otpData.otp;
+  const otp = getVerificationCode(email, otpData);
   try {
-    await authStore.set(`otp:${email}`, OTP_EXPIRY_TIME, JSON.stringify(otpData));
+    const key = `otp:${email}`;
+    const value = JSON.stringify(otpData);
+    if (currentValue === undefined) {
+      await authStore.set(key, PENDING_REGISTRATION_DURATION, value);
+    } else if (!await authStore.replaceIfCurrent(key, currentValue, PENDING_REGISTRATION_DURATION, value)) {
+      throw new AppError("The verification code changed. Try resending again.", 409, "OTP_CHANGED");
+    }
     logger.info("OTP stored in MongoDB", { email });
   } catch (error) {
+    if (error.isOperational) throw error;
     logger.error("Failed to store OTP in MongoDB", { email, error: error.message });
     throw new AppError("Failed to store OTP", 500, "AUTH_STORE_ERROR");
   }
@@ -218,6 +255,16 @@ const sendOTPEmail = async (email, otp) => {
 
 // Helper: Generate a secure random token
 const generateResetToken = () => crypto.randomBytes(32).toString("hex");
+const hashResetToken = (token) => crypto.createHash("sha256").update(token).digest("hex");
+
+function matchesResetToken(data, token) {
+  if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) return false;
+  if (!data.tokenHash) return data.token === token;
+
+  const expected = Buffer.from(data.tokenHash, "hex");
+  const actual = Buffer.from(hashResetToken(token), "hex");
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
 
 // Helper: Store reset token in MongoDB
 const storeResetToken = async (email, token) => {
@@ -225,7 +272,7 @@ const storeResetToken = async (email, token) => {
     await authStore.set(
       `reset:${email}`,
       RESET_TOKEN_EXPIRY,
-      JSON.stringify({ token, expiryTime: Date.now() + RESET_TOKEN_EXPIRY * 1000 })
+      JSON.stringify({ tokenHash: hashResetToken(token), expiryTime: Date.now() + RESET_TOKEN_EXPIRY * 1000 })
     );
     logger.info("Reset token stored in MongoDB", { email });
   } catch (error) {
@@ -239,7 +286,8 @@ const sendResetEmail = async (email, token) => {
   if (!transporter) {
     throw new AppError("Email service not configured", 500, "EMAIL_CONFIG_ERROR");
   }
-  const resetUrl = `${process.env.FRONTEND_URL || "https://careerondoor.tech"}/reset-password?token=${token}&email=${encodeURIComponent(email)}`;
+  const resetUrl = new URL("/reset-password", frontendOrigin);
+  resetUrl.search = new URLSearchParams({ token, email }).toString();
   try {
     await transporter.sendMail({
       from: process.env.EMAIL_USER,
@@ -324,7 +372,8 @@ const sendResetEmail = async (email, token) => {
 // Register User & Send OTP
 exports.register = async (req, res) => {
   try {
-    const { firstName, lastName, username, email, password, avatar } = req.body;
+    const { firstName, lastName, username, password, avatar } = req.body;
+    const email = normalizeEmail(req.body.email);
 
     if (!firstName || !lastName || !username || !email || !password || !avatar) {
       throw new AppError("All fields are required", 400, "MISSING_FIELDS");
@@ -342,6 +391,7 @@ exports.register = async (req, res) => {
         otpIpLimiter.consume(req.ip),
       ]);
     } catch (error) {
+      if (!error.msBeforeNext) throw error;
       logger.warn("Rate limit exceeded for OTP generation", { email, ip: req.ip });
       throw new AppError(
         `Too many OTP requests from this ${error.key.includes("email") ? "email" : "IP"}. Try again in ${Math.round(error.msBeforeNext / 1000)} seconds.`,
@@ -350,12 +400,14 @@ exports.register = async (req, res) => {
       );
     }
 
-    const existingUser = await User.findOne({ email });
+    const [existingUser, existingUsername] = await Promise.all([
+      User.exists({ email }),
+      User.exists({ username }),
+    ]);
     if (existingUser) {
       throw new AppError("User already exists", 400, "USER_EXISTS");
     }
 
-    const existingUsername = await User.findOne({ username });
     if (existingUsername) {
       throw new AppError("Username already taken", 400, "USERNAME_TAKEN");
     }
@@ -378,10 +430,19 @@ exports.register = async (req, res) => {
 // Verify OTP & Create User
 exports.verifyOTP = async (req, res) => {
   try {
-    const { email, otp } = req.body;
+    const { otp } = req.body;
+    const email = normalizeEmail(req.body.email);
 
-    if (!email || !otp) {
+    if (!isValidEmail(email) || typeof otp !== "string" || !/^\d{6}$/.test(otp)) {
       throw new AppError("Email and OTP are required", 400, "MISSING_FIELDS");
+    }
+
+    try {
+      await verifyOtpLimiter.consume(email);
+    } catch (error) {
+      if (!error.msBeforeNext) throw error;
+      res.set("Retry-After", String(Math.ceil(error.msBeforeNext / 1000)));
+      throw new AppError("Too many verification attempts. Try again later.", 429, "RATE_LIMIT_EXCEEDED");
     }
 
     let storedData;
@@ -397,13 +458,12 @@ exports.verifyOTP = async (req, res) => {
       throw new AppError("Failed to verify OTP", 500, "AUTH_STORE_ERROR");
     }
 
-    if (storedData.otp !== otp) {
-      throw new AppError("Invalid OTP", 400, "INVALID_OTP");
+    if (!storedData.expiryTime || Date.now() >= storedData.expiryTime) {
+      throw new AppError("OTP expired. Request a new one.", 400, "OTP_EXPIRED");
     }
 
-    if (!storedData.expiryTime || Date.now() > storedData.expiryTime) {
-      await authStore.remove(`otp:${email}`);
-      throw new AppError("OTP expired. Request a new one.", 400, "OTP_EXPIRED");
+    if (getVerificationCode(email, storedData) !== otp) {
+      throw new AppError("Invalid OTP", 400, "INVALID_OTP");
     }
 
     if (!storedData.firstName || !storedData.lastName || !storedData.username || !storedData.passwordHash) {
@@ -411,7 +471,10 @@ exports.verifyOTP = async (req, res) => {
       throw new AppError("Registration data missing. Sign up again.", 400, "MISSING_DATA");
     }
 
+    const id = new User()._id;
+    const token = jwt.sign({ id }, getSessionKey(), { algorithm: "HS256", expiresIn: "6h" });
     const newUser = await User.create({
+      _id: id,
       firstName: storedData.firstName,
       lastName: storedData.lastName,
       username: storedData.username,
@@ -422,16 +485,12 @@ exports.verifyOTP = async (req, res) => {
 
     await authStore.remove(`otp:${email}`);
 
-    const token = jwt.sign({ id: newUser._id }, process.env.JWT_SECRET, { expiresIn: "6h" });
-
     res.cookie("auth_token", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite:"none",
+      ...sessionCookieOptions,
       maxAge: 6 * 60 * 60 * 1000, // 6 hours
     });
 
-    expiry=Date.now() + 6 * 60 * 60 * 1000; // 6 hours
+    const expiry = Date.now() + 6 * 60 * 60 * 1000; // 6 hours
     res.status(201).json({
       success: true,
       message: "User registered successfully",
@@ -459,7 +518,7 @@ exports.verifyOTP = async (req, res) => {
 // Resend OTP
 exports.resendOTP = async (req, res) => {
   try {
-    const { email } = req.body;
+    const email = normalizeEmail(req.body.email);
 
     if (!email) {
       throw new AppError("Email is required", 400, "MISSING_EMAIL");
@@ -474,6 +533,8 @@ exports.resendOTP = async (req, res) => {
         resendOtpIpLimiter.consume(req.ip),
       ]);
     } catch (error) {
+      if (!error.msBeforeNext) throw error;
+      res.set("Retry-After", String(Math.ceil(error.msBeforeNext / 1000)));
       logger.warn("Rate limit exceeded for OTP resend", { email, ip: req.ip });
       throw new AppError(
         `Too many OTP resend requests from this ${error.key.includes("email") ? "email" : "IP"}. Try again in ${Math.round(error.msBeforeNext / 1000)} seconds.`,
@@ -488,10 +549,11 @@ exports.resendOTP = async (req, res) => {
     }
 
     let storedData;
+    let storedDataStr;
     try {
-      const storedDataStr = await authStore.get(`otp:${email}`);
+      storedDataStr = await authStore.get(`otp:${email}`);
       if (!storedDataStr) {
-        throw new AppError("No registration found for this email", 404, "NO_REGISTRATION");
+        throw new AppError("Your registration expired. Sign up again to get a new code.", 404, "NO_REGISTRATION");
       }
       storedData = JSON.parse(storedDataStr);
     } catch (error) {
@@ -500,10 +562,13 @@ exports.resendOTP = async (req, res) => {
       throw new AppError("Failed to resend OTP", 500, "AUTH_STORE_ERROR");
     }
 
-    const otp = await generateAndStoreOTP(email, storedData);
+    // Resending a usable code keeps the previous email valid if delivery fails.
+    const otp = storedData.expiryTime > Date.now()
+      ? getVerificationCode(email, storedData)
+      : await generateAndStoreOTP(email, storedData, storedDataStr);
     await sendOTPEmail(email, otp);
 
-    res.status(200).json({ success: true, message: "New OTP sent to your email" });
+    res.status(200).json({ success: true, message: "Verification code sent to your email" });
   } catch (error) {
     if (error.isOperational) {
       res.status(error.statusCode).json({ success: false, message: error.message, code: error.code });
@@ -528,10 +593,11 @@ exports.forgotPassword = async (req, res) => {
 
     try {
       await Promise.all([
-        passwordResetEmailLimiter.consume(email),
+        passwordResetEmailLimiter.consume(normalizeEmail(email)),
         passwordResetIpLimiter.consume(req.ip),
       ]);
     } catch (errors) {
+      if (!errors.msBeforeNext) throw errors;
       logger.warn("Rate limit exceeded for password reset", { email, ip: req.ip });
       // Handle multiple errors from Promise.all
       let msBeforeNext = 0;
@@ -557,7 +623,8 @@ exports.forgotPassword = async (req, res) => {
       );
     }
 
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email }) ??
+      (email !== normalizeEmail(email) ? await User.findOne({ email: normalizeEmail(email) }) : null);
     if (!user) {
       logger.info("Password reset requested for non-existent email", { email, ip: req.ip });
       return res.status(200).json({
@@ -603,12 +670,11 @@ exports.validateResetToken = async (req, res) => {
       throw new AppError("Failed to validate token", 500, "AUTH_STORE_ERROR");
     }
 
-    if (storedData.token !== token) {
+    if (!matchesResetToken(storedData, token)) {
       throw new AppError("Invalid or expired reset token", 400, "INVALID_TOKEN");
     }
 
     if (Date.now() > storedData.expiryTime) {
-      await authStore.remove(`reset:${email}`);
       throw new AppError("Reset token has expired", 400, "TOKEN_EXPIRED");
     }
 
@@ -628,13 +694,14 @@ exports.resetPassword = async (req, res) => {
   try {
     const { email, token, password } = req.body;
 
-    if (!email || !token || !password) {
+    if (!email || !token || typeof password !== "string" || !password) {
       throw new AppError("Email, token, and password are required", 400, "MISSING_FIELDS");
     }
 
     let storedData;
+    let storedDataStr;
     try {
-      const storedDataStr = await authStore.get(`reset:${email}`);
+      storedDataStr = await authStore.get(`reset:${email}`);
       if (!storedDataStr) {
         throw new AppError("Invalid or expired reset token", 400, "INVALID_TOKEN");
       }
@@ -645,16 +712,16 @@ exports.resetPassword = async (req, res) => {
       throw new AppError("Failed to reset password", 500, "AUTH_STORE_ERROR");
     }
 
-    if (storedData.token !== token) {
+    if (!matchesResetToken(storedData, token)) {
       throw new AppError("Invalid or expired reset token", 400, "INVALID_TOKEN");
     }
 
     if (Date.now() > storedData.expiryTime) {
-      await authStore.remove(`reset:${email}`);
       throw new AppError("Reset token has expired", 400, "TOKEN_EXPIRED");
     }
 
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email }) ??
+      (email !== normalizeEmail(email) ? await User.findOne({ email: normalizeEmail(email) }) : null);
     if (!user) {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
     }
@@ -664,10 +731,11 @@ exports.resetPassword = async (req, res) => {
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
+    if (!await authStore.removeIfCurrent(`reset:${email}`, storedDataStr)) {
+      throw new AppError("Invalid or expired reset token", 400, "INVALID_TOKEN");
+    }
     user.password = hashedPassword;
     await user.save();
-
-    await authStore.remove(`reset:${email}`);
 
     res.status(200).json({ success: true, message: "Password reset successful" });
   } catch (error) {
@@ -689,24 +757,35 @@ exports.login = async (req, res) => {
       throw new AppError("Email and password are required", 400, "MISSING_FIELDS");
     }
 
-    try {
-      await Promise.all([
-        loginEmailLimiter.consume(email),
-        loginIpLimiter.consume(req.ip),
-      ]);
-    } catch (error) {
+    const emailKey = normalizeEmail(email);
+    if (!isValidEmail(emailKey)) {
+      throw new AppError("Invalid email format", 400, "INVALID_EMAIL");
+    }
+
+    const limitCheck = Promise.all([
+      loginEmailLimiter.consume(emailKey),
+      loginIpLimiter.consume(req.ip),
+    ]).catch(error => {
       if (!Number.isFinite(error?.msBeforeNext)) {
         logger.error("Login rate limiter unavailable", { error: error?.message });
         throw new AppError("Login is temporarily unavailable. Please try again shortly.", 503, "LOGIN_UNAVAILABLE");
       }
+      const retryAfter = Math.max(1, Math.ceil(error.msBeforeNext / 1000));
+      res.set("Retry-After", String(retryAfter));
       throw new AppError(
-        `Too many login attempts. Try again in ${Math.max(1, Math.ceil(error.msBeforeNext / 1000))} seconds.`,
+        `Too many login attempts. Try again in ${retryAfter} seconds.`,
         429,
         "RATE_LIMIT_EXCEEDED"
       );
-    }
+    });
 
-    const user = await User.findOne({ email });
+    const [, accounts] = await Promise.all([
+      limitCheck,
+      User.find({ email: { $in: [email, emailKey] } })
+        .select("firstName lastName username email password avatar admin")
+        .lean(),
+    ]);
+    const user = accounts.find(account => account.email === email) ?? accounts[0];
     if (!user) {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
     }
@@ -716,20 +795,14 @@ exports.login = async (req, res) => {
       throw new AppError("Invalid credentials", 400, "INVALID_CREDENTIALS");
     }
 
-    const limiterResets = await Promise.allSettled([
-      loginEmailLimiter.delete(email),
-      loginIpLimiter.delete(req.ip),
-    ]);
-    if (limiterResets.some((result) => result.status === "rejected")) {
-      logger.warn("Could not reset login rate limiter counters");
-    }
+    await loginEmailLimiter.delete(emailKey).catch(() => {
+      logger.warn("Could not reset the email login rate limiter");
+    });
 
-    const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: "6h" });
+    const token = jwt.sign({ id: user._id }, getSessionKey(), { algorithm: "HS256", expiresIn: "6h" });
 
     res.cookie("auth_token", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "none",
+      ...sessionCookieOptions,
       maxAge: 6 * 60 * 60 * 1000, // 6 hours
     });
     const expiry = Date.now() + 6 * 60 * 60 * 1000;
@@ -762,9 +835,7 @@ exports.login = async (req, res) => {
 exports.logout = (req, res) => {
   try {
     res.clearCookie("auth_token", {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite:"none",
+      ...sessionCookieOptions,
     });
     res.status(200).json({ success: true, message: "Logged out successfully" });
   } catch (error) {

@@ -41,6 +41,7 @@ const InternshipSchema = new mongoose.Schema(
 );
 
 InternshipSchema.index({ last_date: 1 }, { expireAfterSeconds: 0 });
+InternshipSchema.index({ verified: 1, last_date: 1 });
 
 const Internship = mongoose.model('Internship', InternshipSchema);
 module.exports = Internship;
