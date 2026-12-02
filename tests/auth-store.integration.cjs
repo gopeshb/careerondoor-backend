@@ -243,6 +243,7 @@ async function main() {
       const url = new URL(input);
       if (url.hostname === "api.firecrawl.dev") {
         providerRequests++;
+        if (providerRequests === 1) return new Response(null, { status: 401 });
         if (url.pathname.endsWith("/scrape")) {
           return Response.json({ success: true, data: {
             markdown: "New Fixture Employer is hiring a junior JavaScript developer in India. Apply now.",
@@ -266,9 +267,27 @@ async function main() {
       const trigger = token => networkFetch(baseUrl + "/api/internal/listings/sync", {
         method: "POST", headers: { Authorization: "Bearer " + token },
       });
+      const status = async () => (await networkFetch(baseUrl + "/api/internal/listings/sync", {
+        headers: { Authorization: "Bearer " + triggerToken },
+      })).json();
+      const waitForStatus = async expected => {
+        const timeout = Date.now() + 5000;
+        let current;
+        do {
+          current = await status();
+          if (current.status === expected) return current;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        } while (Date.now() < timeout);
+        assert.equal(current.status, expected);
+      };
       assert.equal((await trigger("invalid")).status, 401);
+      assert.equal((await trigger(triggerToken)).status, 202);
+      assert.deepEqual((await waitForStatus("failed")).error, { stage: "firecrawl-search", status: 401, code: null });
       const triggers = await Promise.all([trigger(triggerToken), trigger(triggerToken)]);
       assert.deepEqual(triggers.map(result => result.status).sort(), [200, 202]);
+      const completed = await waitForStatus("completed");
+      assert.equal(completed.attempt, 2);
+      assert.equal(completed.result.inserted, 1);
       const filter = { sourceUrl: triggeredListingUrl };
       let saved;
       const timeout = Date.now() + 5000;
@@ -281,7 +300,7 @@ async function main() {
       assert.equal((await Company.findById(saved.companyId)).name, "New Fixture Employer");
       assert.equal((await Company.findById(saved.companyId)).verified, false);
       assert.equal(await Job.countDocuments(filter), 1);
-      assert.equal(providerRequests, 6);
+      assert.equal(providerRequests, 7);
     } finally {
       global.fetch = networkFetch;
     }

@@ -70,9 +70,9 @@ function makeLimiter({ keyPrefix, points, duration }) {
   };
 }
 
-async function claim(key, expiresAt) {
+async function claim(key, expiresAt, value) {
   try {
-    await AuthState.create({ _id: key, expiresAt });
+    await AuthState.create({ _id: key, expiresAt, value });
     return true;
   } catch (error) {
     if (error.code !== 11000) throw error;

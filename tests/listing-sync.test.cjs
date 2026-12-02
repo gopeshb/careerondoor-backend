@@ -403,3 +403,60 @@ test("a rejected scrape URL does not abort discovery of later postings", async (
   assert.equal(result.listings.length, 1);
   assert.deepEqual(result.failures, [{ type: "job", stage: "firecrawl-scrape", source: "example.com", status: 400 }]);
 });
+
+test("the sync route records failure, allows one retry, and exposes the final result", async t => {
+  const express = require("express");
+  const stateStore = require("../config/auth-store");
+  const worker = require("../services/runListingsSync");
+  const handlers = {};
+  const env = { SYNC_TRIGGER_TOKEN: "fixture-token-".repeat(4), GEMINI_API_KEY: "fixture", FIRECRAWL_API_KEY: "fixture" };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const routePath = require.resolve("../routes/listingSyncRoutes");
+  t.after(() => {
+    delete require.cache[routePath];
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  t.mock.method(express, "Router", () => Object.fromEntries(["use", "get", "post"].map(method =>
+    [method, (...args) => { handlers[method] = args.at(-1); }])));
+  let state;
+  let attempts = 0;
+  t.mock.method(stateStore, "claim", async (_key, _expiry, value) => {
+    if (state) return false;
+    state = value;
+    return true;
+  });
+  t.mock.method(stateStore, "get", async () => state);
+  t.mock.method(stateStore, "replaceIfCurrent", async (_key, current, _duration, value) => {
+    if (state !== current) return false;
+    state = value;
+    return true;
+  });
+  t.mock.method(worker, "runListingsSync", async () => {
+    if (++attempts === 1) throw Object.assign(new Error("fixture"), { syncStage: "firecrawl-search", status: 401 });
+    return { inserted: 1 };
+  });
+  t.mock.method(console, "log", () => {});
+  t.mock.method(console, "error", () => {});
+  require(routePath);
+  async function request(method, token = env.SYNC_TRIGGER_TOKEN) {
+    const response = { code: 200 };
+    const res = { set() {}, status(code) { response.code = code; return this; }, json(body) { response.body = body; } };
+    const req = { query: {}, get: () => "Bearer " + token };
+    let authorized = false;
+    handlers.use(req, res, () => { authorized = true; });
+    if (authorized) await handlers[method](req, res, error => { throw error; });
+    return response;
+  }
+  assert.equal((await request("get", "invalid")).code, 401);
+  assert.equal((await request("post")).code, 202);
+  assert.equal((await request("get")).body.error.stage, "firecrawl-search");
+  const retries = await Promise.all([request("post"), request("post")]);
+  assert.deepEqual(retries.map(reply => reply.code).sort(), [200, 202]);
+  assert.equal((await request("get")).body.result.inserted, 1);
+  assert.equal((await request("post")).body.status, "already-triggered");
+  assert.equal(attempts, 2);
+});
