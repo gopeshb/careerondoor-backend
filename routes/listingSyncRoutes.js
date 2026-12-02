@@ -28,7 +28,11 @@ router.post("/", async (req, res, next) => {
     res.status(202).json({ status: "accepted" });
     void runListingsSync({ dryRun: false, save: saveListingBatch })
       .then(result => console.log("Listing sync finished", JSON.stringify(result)))
-      .catch(() => console.error("Listing sync failed"));
+      .catch(error => console.error("Listing sync failed", JSON.stringify({
+        stage: error.syncStage ?? "sync-setup",
+        status: Number.isInteger(error.status) ? error.status : null,
+        code: Number.isInteger(error.code) ? error.code : null,
+      })));
   } catch (error) {
     next(error);
   }

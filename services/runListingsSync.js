@@ -12,11 +12,17 @@ async function runListingsSync({ dryRun = true, fetchImpl = fetch, save, sources
   const { listings, failures, skipped } = await collectListings({ firecrawl, sources, fetchImpl });
   const jobs = listings.filter(listing => listing.type === "job").length;
   const internships = listings.length - jobs;
-  const result = save
-    ? { ...await save({ listings, dryRun, sources }), failedBatches: [] }
-    : await importListings({
-      backendUrl: LISTINGS_BACKEND_URL, token: LISTINGS_IMPORT_TOKEN, listings, dryRun, fetchImpl,
-    });
+  let result;
+  try {
+    result = save
+      ? { ...await save({ listings, dryRun, sources }), failedBatches: [] }
+      : await importListings({
+        backendUrl: LISTINGS_BACKEND_URL, token: LISTINGS_IMPORT_TOKEN, listings, dryRun, fetchImpl,
+      });
+  } catch (error) {
+    error.syncStage = save ? "mongodb-save" : "bulk-import";
+    throw error;
+  }
   return {
     ...result, dryRun, jobs, internships,
     jobsShortfall: profiles.job.target - jobs, internshipsShortfall: profiles.internship.target - internships,

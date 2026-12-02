@@ -94,7 +94,10 @@ async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, ext
       try {
         results.push(await firecrawl.search(query));
       } catch (error) {
-        if ([401, 403].includes(error.status)) throw error;
+        if ([401, 403].includes(error.status)) {
+          error.syncStage = "firecrawl-search";
+          throw error;
+        }
         failures.push({ type, reason: "Discovery request failed" });
       }
     }
@@ -122,6 +125,7 @@ async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, ext
       if (!url || (sources.length && !source)) { skipped.unapproved++; continue; }
       if (seen.has(url.href) || publishedUrls.has(url.href)) { skipped.duplicates++; continue; }
       seen.add(url.href);
+      let stage = "firecrawl-scrape";
       try {
         if (direct?.closed) { skipped.closed++; continue; }
         const fallback = direct ? null : await scrapePage(url.href, type);
@@ -145,6 +149,7 @@ async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, ext
         const body = direct?.text ?? fallback?.markdown;
         const title = direct?.title;
         if (typeof body !== "string" || !body.trim()) continue;
+        stage = "gemini-extraction";
         const data = await extract(body.slice(0, 24000), { fetchImpl, instruction: profile.instruction });
         if (data.status !== "eligible") {
           const reason = ["closed", "ineligible", "unverified"].includes(data.status) ? data.status : "unverified";
@@ -164,12 +169,16 @@ async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, ext
         publishedUrls.add(finalUrl.href);
         accepted++;
       } catch (error) {
-        if ([400, 401, 403, 404].includes(error.status)) throw error;
-        if (error.status === 429) {
+        if ([401, 403].includes(error.status) ||
+            (stage === "gemini-extraction" && [400, 404].includes(error.status))) {
+          error.syncStage = stage;
+          throw error;
+        }
+        if (stage === "gemini-extraction" && error.status === 429) {
           failures.push({ type, reason: "Gemini quota reached" });
           return { listings, failures, skipped };
         }
-        failures.push({ type, source: url.hostname });
+        failures.push({ type, stage, source: url.hostname, status: error.status ?? null });
       }
     }
   }
