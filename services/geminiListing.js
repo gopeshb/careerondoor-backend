@@ -26,6 +26,21 @@ function geminiError(message, status) {
   return error;
 }
 
+const safeReasons = new Set(["API_KEY_INVALID", "API_KEY_SERVICE_BLOCKED", "API_KEY_IP_ADDRESS_BLOCKED",
+  "API_KEY_HTTP_REFERRER_BLOCKED", "SERVICE_DISABLED", "CONSUMER_INVALID", "BILLING_DISABLED",
+  "FREE_TIER_VERIFICATION_REQUIRED"]);
+
+async function readGeminiFailureReason(response) {
+  if (![400, 401, 403].includes(response.status)) return;
+  const { error } = await response.json();
+  const reason = error?.details?.find(detail => safeReasons.has(detail?.reason))?.reason;
+  if (reason) return reason;
+  const message = typeof error?.message === "string" ? error.message : "";
+  if (/reported as leaked/i.test(message)) return "KEY_REPORTED_LEAKED";
+  if (/project has been denied access/i.test(message)) return "PROJECT_ACCESS_DENIED";
+  if (response.status === 403) return "PERMISSION_DENIED";
+}
+
 function validateExtraction(result) {
   if (!result || typeof result !== "object" ||
       !properties.status.enum.includes(result.status) || !properties.type.enum.includes(result.type) ||
@@ -80,7 +95,7 @@ async function extractListing(pageText, { fetchImpl = fetch, instruction = "", s
         },
       }),
     },
-    { label: "Gemini", fetchImpl, sleep }
+    { label: "Gemini", fetchImpl, sleep, readFailureReason: readGeminiFailureReason }
   );
   let result;
   try {

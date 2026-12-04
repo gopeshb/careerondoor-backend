@@ -70,6 +70,7 @@ router.post("/", async (req, res, next) => {
           stage: error.syncStage ?? "sync-setup",
           status: Number.isInteger(error.status) ? error.status : null,
           code: Number.isInteger(error.code) ? error.code : null,
+          ...(error.providerReason ? { providerReason: error.providerReason } : {}),
         };
         console.error("Listing sync failed", JSON.stringify(failure));
         await recordResult("failed", { error: failure });

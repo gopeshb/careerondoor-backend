@@ -12,6 +12,21 @@ const collectListings = options => collect({
 
 const sources = [{ hostname: "example.com", pathPrefix: "/jobs/", company: "Example" }];
 
+test("Gemini reports only a safe permission failure reason", async t => {
+  const original = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "fixture";
+  t.after(() => {
+    if (original === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = original;
+  });
+  await assert.rejects(extractListing("Example software job in India", {
+    fetchImpl: async () => Response.json({ error: { message: "sensitive provider text",
+      details: [{ reason: "API_KEY_SERVICE_BLOCKED", metadata: { project: "private-project" } }],
+    } }, { status: 403 }),
+  }), error => error.status === 403 && error.providerReason === "API_KEY_SERVICE_BLOCKED" &&
+    !String(error).includes("sensitive provider text") && !JSON.stringify(error).includes("private-project"));
+});
+
 test("canonical URLs deduplicate tracking links and reject unapproved paths", () => {
   assert.equal(canonicalUrl("https://example.com/jobs/1?utm_source=x#top").href, "https://example.com/jobs/1");
   assert.equal(approvedSource(new URL("https://example.com/jobs-other/1"), sources), undefined);
