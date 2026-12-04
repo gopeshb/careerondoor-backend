@@ -1,5 +1,5 @@
 const internshipTarget = 0;
-const openSearchTerms = "careers apply -site:linkedin.com -site:indeed.com -site:glassdoor.co.in -site:glassdoor.com";
+const openSearchTerms = 'careers "apply" -site:linkedin.com -site:indeed.com -site:glassdoor.com -site:instahyre.com -site:remoterocketship.com -site:naukri.com';
 
 function createDiscoveryStrategy({ type, target, focuses, query, instruction, reserveCredits = 0 }) {
   return {

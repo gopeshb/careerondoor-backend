@@ -20,7 +20,7 @@ test("posting URL validation rejects live search-page examples and keeps individ
     "https://in.indeed.com/q-junior-software-engineer-l-hyderabad,-telangana-jobs.html",
   ]) assert.equal(postingUrl(directory), null);
   assert.ok(postingUrl("https://jobs.apple.com/en-in/details/200696475"));
-  assert.ok(postingUrl("https://in.indeed.com/viewjob?jk=example"));
+  assert.equal(postingUrl("https://in.indeed.com/viewjob?jk=example"), null);
 });
 
 test("Gemini reports only a safe permission failure reason", async t => {
@@ -449,11 +449,11 @@ test("a rejected scrape URL does not abort discovery of later postings", async (
     firecrawl: {
       async search(query) {
         if (query.includes("internships")) return [];
-        return ["broken", "forbidden", "valid"].map(slug => ({ url: `https://example.com/jobs/${slug}` }));
+        return [100, 200, 300].map(id => ({ url: `https://jobs.apple.com/en-in/details/${id}` }));
       },
       async scrape(url) {
-        if (url.endsWith("/broken")) throw Object.assign(new Error("Rejected URL"), { status: 400 });
-        if (url.endsWith("/forbidden")) throw Object.assign(new Error("Forbidden URL"), { status: 403 });
+        if (url.endsWith("/100")) throw Object.assign(new Error("Rejected URL"), { status: 400 });
+        if (url.endsWith("/200")) throw Object.assign(new Error("Forbidden URL"), { status: 403 });
         return { metadata: { sourceURL: url, statusCode: 200 }, markdown: "Example is hiring. [Apply here.](/jobs/valid/apply)" };
       },
     },
@@ -462,7 +462,7 @@ test("a rejected scrape URL does not abort discovery of later postings", async (
   });
   assert.equal(result.listings.length, 1);
   assert.deepEqual(result.failures, [400, 403].map(status =>
-    ({ type: "job", stage: "firecrawl-scrape", source: "example.com", status })));
+    ({ type: "job", stage: "firecrawl-scrape", source: "jobs.apple.com", status })));
 });
 
 test("open discovery can extract directly from a structured posting after scrape credits run out", async () => {
@@ -477,7 +477,7 @@ test("open discovery can extract directly from a structured posting after scrape
       assert.equal(String(address), url);
       return new Response('<a href="/apply">Apply now</a><script type="application/ld+json">' + JSON.stringify({
         "@type": "JobPosting", title: "Junior engineer", description: "Software development in India",
-        hiringOrganization: { name: "Example" },
+        hiringOrganization: { name: "Example", sameAs: "https://example.com" },
       }) + "</script>", { headers: { "content-type": "text/html" } });
     },
     extract: async text => {
@@ -488,10 +488,29 @@ test("open discovery can extract directly from a structured posting after scrape
   });
   assert.equal(result.listings.length, 1);
   assert.equal(result.listings[0].title, "Junior engineer");
+  assert.equal(result.listings[0].applyUrl, url);
+});
+
+test("an aggregator with a job schema and an Apply link cannot publish an employer's job", async () => {
+  const result = await collectListings({
+    firecrawl: {
+      async search(query) {
+        return query.includes("internships") ? [] : [{ url: "https://aggregator.example/jobs/engineer" }];
+      },
+      async scrape() { assert.fail("No credits should be spent on an unverified host"); },
+    },
+    openPageFetch: async () => new Response('<a href="/jobs/engineer/apply">Apply now</a>' +
+      '<script type="application/ld+json">{"@type":"JobPosting","title":"Junior Engineer",' +
+      '"description":"Entry-level software role","hiringOrganization":{"name":"Example",' +
+      '"sameAs":"https://employer.example"}}</script>', { headers: { "content-type": "text/html" } }),
+    extract: async () => assert.fail("Do not send aggregator pages to Gemini"),
+  });
+  assert.equal(result.listings.length, 0);
+  assert.equal(result.skipped.unverified, 1);
 });
 
 test("open discovery can use an individual HTML job page without structured metadata", async () => {
-  const url = "https://careers.example.com/jobs/associate";
+  const url = "https://jobs.apple.com/en-in/details/300";
   const result = await collectListings({
     firecrawl: {
       remainingCredits: 0,

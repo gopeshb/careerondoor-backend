@@ -1,4 +1,4 @@
-const { postingUrl, approvedSource } = require("../config/listing-sources");
+const { canonicalUrl, postingUrl, approvedSource, recognizedJobDetail } = require("../config/listing-sources");
 const profiles = require("../config/listing-discovery");
 const { extractListing } = require("./geminiListing");
 
@@ -55,7 +55,13 @@ async function readOfficialPage(url, fetchImpl) {
           ? validThrough + "T23:59:59.999+05:30" : validThrough);
         if (Number.isFinite(expires) && expires <= Date.now()) return { closed: true };
         return {
-          title: posting.title, applyUrl,
+          title: posting.title, applyUrl, employer: posting.hiringOrganization?.name,
+          employerOwnsPage: [posting.hiringOrganization?.url, posting.hiringOrganization?.sameAs].some(value => {
+            const company = canonicalUrl(value);
+            if (!company) return false;
+            const host = company.hostname.replace(/^www\./, "");
+            return url.hostname === host || url.hostname.endsWith("." + host);
+          }),
           text: [posting.title, apply, JSON.stringify(posting)].filter(Boolean).join("\n").slice(0, 24000),
         };
       }
@@ -79,7 +85,8 @@ async function* readCandidates(candidates, sources, readPage, openPageFetch) {
       const url = postingUrl(candidate?.url);
       const source = url && approvedSource(url, sources);
       const direct = source || (url && openPageFetch && !sources.length) ? await readPage(url) : null;
-      return { url, source, direct: source || direct?.applyUrl || direct?.closed || direct?.directory ? direct : null };
+      return { url, source, direct: source || direct?.closed || direct?.directory ||
+        (direct?.applyUrl && (direct.employerOwnsPage || recognizedJobDetail(url))) ? direct : null };
     }));
     yield* pages;
   }
@@ -154,6 +161,7 @@ async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, ext
       try {
         if (direct?.closed) { skipped.closed++; continue; }
         if (direct?.directory) { skipped.unapproved++; continue; }
+        if (!source && !direct && !recognizedJobDetail(url)) { skipped.unverified++; continue; }
         if (!direct && !scrapedPages.has(url.href) && !firecrawl.quotaStatus &&
             !strategy.canScrape(firecrawl.remainingCredits)) {
           skipped.scrapeBudget++;
@@ -168,7 +176,8 @@ async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, ext
           continue;
         }
         const finalUrl = postingUrl(direct ? url.href : fallback.metadata.sourceURL);
-        if (!finalUrl || (source ? approvedSource(finalUrl, sources) !== source : finalUrl.hostname !== url.hostname)) {
+        if (!finalUrl || (source ? approvedSource(finalUrl, sources) !== source :
+          finalUrl.hostname !== url.hostname || (!direct?.employerOwnsPage && !recognizedJobDetail(finalUrl)))) {
           skipped.unapproved++;
           continue;
         }
@@ -190,14 +199,14 @@ async function collectListings({ firecrawl, sources = [], fetchImpl = fetch, ext
           continue;
         }
         if (!strategy.accepts(data)) { skipped.wrongType++; continue; }
-        const company = source?.company ?? data.company;
+        const company = source?.company ?? direct?.employer ?? data.company;
         if (!company || (!source && !data.applicationEvidence) || !data.description || !(title || data.title)) {
           skipped.unverified++;
           continue;
         }
         listings.push({
           ...data, title: title || data.title, company,
-          sourceUrl: finalUrl.href, applyUrl: applyUrl || finalUrl.href,
+          sourceUrl: finalUrl.href, applyUrl: finalUrl.href,
         });
         publishedUrls.add(finalUrl.href);
         accepted++;
