@@ -18,6 +18,9 @@ test("posting URL validation rejects live search-page examples and keeps individ
     "https://www.remoterocketship.com/country/asia/jobs/junior-software-engineer/",
     "https://www.instahyre.com/entry-level-software-engineering-jobs-in-north-india/?page=2",
     "https://in.indeed.com/q-junior-software-engineer-l-hyderabad,-telangana-jobs.html",
+    "https://himalayas.app/jobs/countries/india/entry-level-software-developer?page=2",
+    "https://apna.co/jobs/junior-software-engineer-jobs",
+    "https://wellfound.com/role/l/software-engineer/india",
   ]) assert.equal(postingUrl(directory), null);
   assert.ok(postingUrl("https://jobs.apple.com/en-in/details/200696475"));
   assert.equal(postingUrl("https://in.indeed.com/viewjob?jk=example"), null);
