@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { canonicalUrl, approvedSource } = require("../config/listing-sources");
+const { canonicalUrl, approvedSource, postingUrl } = require("../config/listing-sources");
 const { createFirecrawl } = require("../services/firecrawlListings");
 const { extractListing } = require("../services/geminiListing");
 const { collectListings: collect } = require("../services/listingSync");
@@ -12,6 +12,17 @@ const collectListings = options => collect({
 
 const sources = [{ hostname: "example.com", pathPrefix: "/jobs/", company: "Example" }];
 
+test("posting URL validation rejects live search-page examples and keeps individual URLs", () => {
+  for (const directory of [
+    "https://jobs.apple.com/en-in/search?location=india-INDC",
+    "https://www.remoterocketship.com/country/asia/jobs/junior-software-engineer/",
+    "https://www.instahyre.com/entry-level-software-engineering-jobs-in-north-india/?page=2",
+    "https://in.indeed.com/q-junior-software-engineer-l-hyderabad,-telangana-jobs.html",
+  ]) assert.equal(postingUrl(directory), null);
+  assert.ok(postingUrl("https://jobs.apple.com/en-in/details/200696475"));
+  assert.ok(postingUrl("https://in.indeed.com/viewjob?jk=example"));
+});
+
 test("Gemini reports only a safe permission failure reason", async t => {
   const original = process.env.GEMINI_API_KEY;
   process.env.GEMINI_API_KEY = "fixture";
@@ -19,12 +30,38 @@ test("Gemini reports only a safe permission failure reason", async t => {
     if (original === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = original;
   });
+  let requests = 0;
   await assert.rejects(extractListing("Example software job in India", {
-    fetchImpl: async () => Response.json({ error: { message: "sensitive provider text",
+    fetchImpl: async () => { requests++; return Response.json({ error: { message: "sensitive provider text",
       details: [{ reason: "API_KEY_SERVICE_BLOCKED", metadata: { project: "private-project" } }],
-    } }, { status: 403 }),
+    } }, { status: 403 }); },
   }), error => error.status === 403 && error.providerReason === "API_KEY_SERVICE_BLOCKED" &&
     !String(error).includes("sensitive provider text") && !JSON.stringify(error).includes("private-project"));
+  assert.equal(requests, 1);
+});
+
+test("Gemini retries a generic 403 and returns the third attempt when it succeeds", async t => {
+  const original = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "fixture";
+  t.after(() => {
+    if (original === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = original;
+  });
+  let requests = 0;
+  const delays = [];
+  const result = await extractListing("Example software job in India", {
+    sleep: async delay => delays.push(delay),
+    fetchImpl: async () => {
+      if (++requests < 3) return Response.json({ error: { message: "Permission denied" } }, { status: 403 });
+      return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({
+        status: "ineligible", type: null, title: null, cities: [], remote: false, requiredSkills: [], preferredSkills: [],
+        description: null, deadline: null, deadlineEvidence: null, minExperience: null, duration: null,
+      }) }] } }] });
+    },
+  });
+  assert.equal(result.status, "ineligible");
+  assert.equal(requests, 3);
+  assert.deepEqual(delays, [500, 1000]);
 });
 
 test("canonical URLs deduplicate tracking links and reject unapproved paths", () => {
@@ -417,7 +454,7 @@ test("a rejected scrape URL does not abort discovery of later postings", async (
       async scrape(url) {
         if (url.endsWith("/broken")) throw Object.assign(new Error("Rejected URL"), { status: 400 });
         if (url.endsWith("/forbidden")) throw Object.assign(new Error("Forbidden URL"), { status: 403 });
-        return { metadata: { sourceURL: url, statusCode: 200 }, markdown: "Example is hiring. Apply here." };
+        return { metadata: { sourceURL: url, statusCode: 200 }, markdown: "Example is hiring. [Apply here.](/jobs/valid/apply)" };
       },
     },
     extract: async () => ({ status: "eligible", type: "job", company: "Example", title: "Engineer",

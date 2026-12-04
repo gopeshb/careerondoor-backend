@@ -95,7 +95,7 @@ async function extractListing(pageText, { fetchImpl = fetch, instruction = "", s
         },
       }),
     },
-    { label: "Gemini", fetchImpl, sleep, readFailureReason: readGeminiFailureReason }
+    { label: "Gemini", fetchImpl, sleep, readFailureReason: readGeminiFailureReason, retryUnknownPermissionDenied: true }
   );
   let result;
   try {

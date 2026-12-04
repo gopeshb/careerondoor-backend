@@ -2,7 +2,7 @@ const { createHash } = require("node:crypto");
 const Job = require("../models/Job");
 const Internship = require("../models/Internship");
 const Company = require("../models/Company");
-const { canonicalUrl, approvedSource } = require("../config/listing-sources");
+const { postingUrl, approvedSource } = require("../config/listing-sources");
 
 const fiveDays = 5 * 24 * 60 * 60 * 1000;
 const listingModels = new Map([["job", Job], ["internship", Internship]]);
@@ -28,8 +28,8 @@ async function saveListingBatch({ listings, dryRun, sources = [], now = new Date
     const model = listingModels.get(item?.type);
     const role = text(item?.title, 180);
     const company = text(item?.company, 180);
-    const sourceUrl = canonicalUrl(item?.sourceUrl);
-    const applyUrl = canonicalUrl(item?.applyUrl);
+    const sourceUrl = postingUrl(item?.sourceUrl);
+    const applyUrl = postingUrl(item?.applyUrl);
     const source = sourceUrl && approvedSource(sourceUrl, sources);
     const sourceKey = sourceUrl && "web:" + createHash("sha256").update(sourceUrl.href).digest("hex");
     const description = text(item?.description, 250);

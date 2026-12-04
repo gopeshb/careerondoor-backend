@@ -63,6 +63,18 @@ router.post("/", async (req, res, next) => {
       JSON.stringify({ ...state, status, finishedAt: new Date().toISOString(), ...details }));
     void runListingsSync({ dryRun: false, save: saveListingBatch })
       .then(async result => {
+        const noWrites = result.inserted === 0 && result.updated === 0;
+        if (noWrites && (result.failures?.length || result.failedBatches?.length || result.firecrawlQuotaStatus)) {
+          const firstFailure = result.failures?.[0];
+          const failure = {
+            stage: result.firecrawlQuotaStatus ? "firecrawl-quota" : firstFailure?.stage ?? "listing-discovery",
+            status: result.firecrawlQuotaStatus ?? firstFailure?.status ?? null,
+            code: null,
+          };
+          await recordResult("failed", { error: failure, result });
+          console.error("Listing sync failed", JSON.stringify(failure));
+          return;
+        }
         await recordResult("completed", { result });
         console.log("Listing sync finished", JSON.stringify(result));
       }, async error => {

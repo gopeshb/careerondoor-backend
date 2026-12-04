@@ -1,5 +1,7 @@
 const isHttpsUrl = require("./https-url");
 
+const nonPostingUrl = /^https:\/\/[^/?#]+\/?(?:[?#]|$)|^https:\/\/[^/?#]+\/(?:[^/?#]+\/)?(?:search(?:-jobs)?|job-search|careers|jobs)\/?(?:[?#]|$)|^https:\/\/(?:[^/?#]+\.)?instahyre\.com\/(?:[^/?#]*-jobs(?:-in-[^/?#]+)?|search)\/?(?:[?#]|$)|^https:\/\/(?:[^/?#]+\.)?remoterocketship\.com\/(?:country|regions?)\/|^https:\/\/(?:[^/?#]+\.)?indeed\.com\/(?:q-|jobs(?:[/?#]|$))|^https:\/\/(?:[^/?#]+\.)?glassdoor\.(?:co\.in|com)\/Job\//i;
+
 function canonicalUrl(value) {
   if (!isHttpsUrl(value)) return null;
   const url = new URL(value);
@@ -21,4 +23,9 @@ function approvedSource(url, sources) {
   });
 }
 
-module.exports = { canonicalUrl, approvedSource };
+function postingUrl(value) {
+  const url = canonicalUrl(value);
+  return url && !nonPostingUrl.test(url.href) ? url : null;
+}
+
+module.exports = { canonicalUrl, approvedSource, postingUrl, nonPostingUrl };

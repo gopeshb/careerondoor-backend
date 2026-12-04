@@ -246,7 +246,7 @@ async function main() {
         if (providerRequests === 1) return new Response(null, { status: 401 });
         if (url.pathname.endsWith("/scrape")) {
           return Response.json({ success: true, data: {
-            markdown: "New Fixture Employer is hiring a junior JavaScript developer in India. Apply now.",
+            markdown: "New Fixture Employer is hiring a junior JavaScript developer in India. [Apply now.](/careers/triggered-job/apply)",
             metadata: { statusCode: 200, sourceURL: triggeredListingUrl },
           } });
         }
